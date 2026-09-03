@@ -1,6 +1,6 @@
-# Privacy Policy — SFDT SF Helper (`@sfdt/extension`)
+# Privacy Policy — SFDT for Salesforce (`@sfdt/extension`)
 
-**Last updated: 2026-06-25**
+**Last updated: 2026-08-12**
 
 This Chrome extension is designed for Salesforce admins and developers. Its full source code is published in the public [`sfdt` repository on GitHub](https://github.com/scoobydrew83/sfdt) — you can verify every claim below against the code.
 
@@ -28,8 +28,23 @@ All extension state lives in `chrome.storage.local` inside your Chrome profile. 
 | `sfdt.settings` | Your per-feature toggles, AI provider preferences, bridge token | When you save the options page |
 | `sfdt.killswitch.cache` | The most-recent server-disabled feature list from the local bridge ping | After every successful bridge ping |
 | `sfdt.telemetry` | Opt-in local feature-use counters (see below) | Only when you've enabled telemetry |
+| `sfdt.activity` | The last 100 operations you ran — timestamp, tool, outcome, and a truncated description of the target (see below) | After a SOQL/SOSL run, an anonymous Apex execution, a metadata deploy or retrieve, or a bridge tool run |
 
-You can clear all of it from `chrome://extensions` → SFDT SF Helper → Site data → Remove all.
+You can clear all of it from `chrome://extensions` → SFDT for Salesforce → Site data → Remove all.
+
+### The activity log (`sfdt.activity`)
+
+This is the only local key that can contain Salesforce data, so it is worth
+being precise about.
+
+- **What it stores:** a timestamp, the tool id, a short action label ("SOQL Query", "Deploy"), the outcome (success/failed), and a `resource` string describing what was acted on — the **first 120 characters** of your SOQL statement or Apex snippet, a class name, or a deploy job id.
+- **What it never stores:** query *results*. No records, no field values returned by Salesforce, ever.
+- **Why 120 characters:** enough to recognise a run in the Workspace Overview, not enough to be a data export. A `WHERE` clause can contain personal data, and the cap is applied before anything is written to disk (whitespace is collapsed first, so it cannot be padded past the limit).
+- **Bounded:** 100 entries. The oldest falls off as new ones arrive.
+- **Turn it off:** Options → Activity log → uncheck "Record recent activity". Nothing is written while it's off.
+- **Clear it:** the "Clear" action on the Workspace Overview panel, or Options → Activity log → "Clear activity log now".
+
+Like everything else here, it stays in this browser profile — it is not synced and never leaves your device.
 
 ---
 
@@ -58,7 +73,20 @@ The SOQL Query Runner, Org Limits, REST API Explorer, Inspect Record, and Show A
 
 The Workspace org picker and the Switch Org feature read your existing Salesforce session cookies to list the orgs you're already logged in to, so you can target a tool at the org you choose. Only the org hostnames are used (to label and select an org); cookie values are never displayed and never leave your device. The Org Health panel reads the CLI's local audit/monitor snapshots through the same `http://127.0.0.1:7654` bridge described below.
 
+To reach the API of the org you're viewing — including orgs served through Microsoft Defender (`.mcas.ms`) proxies, US GovCloud (`.mil`), or Salesforce China (`.sfcrmapps.cn`) — the background worker resolves the correct instance host and remembers it per host in memory-only session storage (`chrome.storage.session`, cleared when the browser closes). This cache stores only the resolved hostname and org id; it never stores the session cookie. In an incognito window the extension keeps a **separate** session (`incognito: "split"`), so incognito and normal browsing never share resolved sessions.
+
 When you use a feature that calls the local bridge (e.g. "Deploy this Flow"), the extension sends the Flow's developer name (e.g. `My_Flow`) to `http://127.0.0.1:7654` so the local sfdt CLI on your machine can run the deploy. The data goes from your browser to a process running on the same machine — it never leaves your device.
+
+**Generate query (SOQL Runner) — off by default.** When you switch this on and press Generate, the extension sends the description you typed plus a *schema table* for the objects involved — object and field API names, labels, data types, whether a field is required, and its inline help text — through the same local bridge. It does **not** send any record data: the prompt is assembled from the object describe only, and a check refuses the send outright if a value from the results table on screen ever appears in the assembled text. What the CLI then does with that prompt is the AI section below: it goes to whichever provider *you* configured, under your own API key. If you have not started the bridge, or the CLI project has `"features.ai": false`, nothing is sent and the panel tells you what to enable.
+
+**Delete record (Inspect Record) — off by default.** Deleting a record is the one thing the
+extension can do that you cannot undo from here, so it ships **off** and has its own toggle on
+the options page, separate from Inspect Record itself. With it off, no Delete control is built
+at all — it is absent from the page, not hidden. With it on, deleting still requires typing the
+object's API name to confirm. The deleted record goes to your org's Recycle Bin, whose retention
+is governed by your org's settings, not by this extension. **No new permission is involved:**
+the delete is an ordinary REST call against the Salesforce session you are already using, over
+the same worker-proxied path as every other call described above.
 
 ---
 
@@ -71,7 +99,12 @@ The extension manifest requests the following permissions. Each is used for the 
 | `storage` | Save your per-feature toggles and (opt-in) local telemetry counters |
 | `clipboardWrite` | Copy generated output to your clipboard on demand — e.g. the Flow Health Check report, SOQL results, the object schema for prompts, and the Copy-JSON actions on the Org Limits / Org Health panels |
 | `cookies` | Detect which Salesforce orgs you're logged in to by reading your existing Salesforce session cookies, so the Workspace org picker / Switch Org can target the org you choose. Cookies are read locally and never transmitted off your device. |
+| `contextMenus` | Add an optional right-click **"SFDT: Inspect this record"** item on Salesforce pages, so you can open the record inspector for the record in the page URL or a right-clicked record link. The menu only reads the URL to find a record Id; it never reads cookies or session data, and it only appears on your Salesforce hosts. Toggle it off under Options → Features. |
+| `sidePanel` | Dock the extension's own tool panel alongside Lightning, so the Workspace tools stay open beside the Salesforce page you're working on. It reads no new data and expands no host access — the panel uses the same in-browser session resolution as the Workspace tab. Chrome only; on Firefox the same panel opens through the native sidebar with no extra permission. |
 | `host_permissions: https://*.salesforce.com/*, https://*.salesforce-setup.com/*, https://*.my.salesforce.com/*, https://*.lightning.force.com/*` | Run feature scripts and call the Tooling/REST APIs on Salesforce pages of your logged-in org |
+| `host_permissions: https://*.my.salesforce.mil/*, https://*.lightning.force.mil/*` | Same support for **US Government Cloud (GovCloud)** orgs, which serve on the `.mil` top-level domain. Only the `sid` cookie of these hosts is read, locally, to resolve the org's API session — never transmitted off your device. |
+| `host_permissions: https://*.sfcrmapps.cn/*` | Same support for **Salesforce China** orgs (operated in-country on the `.sfcrmapps.cn` domain). Session resolution only; nothing leaves your device. |
+| `host_permissions: https://*.mcas.ms/*` | Same support when your org is fronted by a **Microsoft Defender for Cloud Apps** reverse proxy (the `.mcas.ms` domain). The proxied session's `sid` cookie is read locally to authenticate API calls back through the proxy; it never leaves your device. |
 | `host_permissions: http://localhost/*, http://127.0.0.1/*` | Talk to the local sfdt CLI bridge running on your own machine (default port 7654); inactive until you start the bridge yourself |
 
 ---

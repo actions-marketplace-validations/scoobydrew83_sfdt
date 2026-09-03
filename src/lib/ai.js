@@ -1,5 +1,7 @@
 import { execa } from 'execa';
 import { redactSensitiveData } from './audit-logger.js';
+import { resolveEnvHeaders } from './env-headers.js';
+import { isLoopbackUrl } from './config-trust.js';
 
 // ─── Provider helpers ─────────────────────────────────────────────────────────
 
@@ -33,6 +35,7 @@ export function getHttpConfig(config) {
     apiKeyEnv,
     apiKey: apiKeyEnv ? process.env[apiKeyEnv] || '' : '',
     headers: ai.headers && typeof ai.headers === 'object' ? ai.headers : {},
+    headersEnv: ai.headersEnv && typeof ai.headersEnv === 'object' ? ai.headersEnv : {},
     timeoutMs: Number(ai.timeoutMs) > 0 ? Number(ai.timeoutMs) : HTTP_DEFAULT_TIMEOUT,
   };
 }
@@ -60,7 +63,10 @@ export async function isHttpAvailable(config) {
   // `GET {baseURL}/models` (present on Ollama, LM Studio, llama.cpp, vLLM,
   // LocalAI, …) rather than Ollama's `/api/tags`, so non-Ollama local servers
   // aren't mis-flagged unavailable.
-  if (/^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])/i.test(baseURL)) {
+  // Same loopback test the config sanitizer applies — imported rather than
+  // re-spelled, because this copy had drifted further (no trailing boundary, so
+  // it also accepted `http://127.0.0.1.evil.com`).
+  if (isLoopbackUrl(baseURL)) {
     try {
       const controller = new AbortController();
       const t = setTimeout(() => controller.abort(), 2000);
@@ -191,6 +197,14 @@ export function aiUnavailableMessage(config) {
   }
 }
 
+/**
+ * Stands in for an EMPTY allowlist on the Claude CLI.
+ *
+ * Matches no real tool, so it grants nothing while keeping the `--allowedTools`
+ * flag unambiguously present. See the note in `runClaudePrompt`.
+ */
+const NO_TOOLS_SENTINEL = '__none__';
+
 // ─── Claude provider ──────────────────────────────────────────────────────────
 
 async function runClaudePrompt(prompt, options) {
@@ -203,8 +217,21 @@ async function runClaudePrompt(prompt, options) {
   }
 
   const args = ['-p', prompt];
-  if (allowedTools && allowedTools.length > 0) {
-    args.push('--allowedTools', allowedTools.join(','));
+  // Gated on the array EXISTING, not on it being non-empty. `allowedTools: []`
+  // means "no tools at all" — the most restrictive request a caller can make —
+  // and the old `.length > 0` test silently turned that into NO sandbox flag,
+  // falling back to claude's ambient permission defaults. Both sibling providers
+  // already carry this fix (runGeminiPrompt, runOpenAiPrompt); claude is the
+  // DEFAULT provider and was the one left behind. `buildSnapshotSummary` in
+  // notifier.js passes `[]` while feeding the model org-derived text, which is
+  // exactly where a prompt injection would land.
+  //
+  // An empty list is sent as a sentinel rather than as `--allowedTools ""`,
+  // because an empty flag value is ambiguous — a CLI that reads it as "unset"
+  // would reinstate the very bug this fixes. A name matching no real tool
+  // grants nothing, and cannot be misread.
+  if (Array.isArray(allowedTools)) {
+    args.push('--allowedTools', allowedTools.length > 0 ? allowedTools.join(',') : NO_TOOLS_SENTINEL);
   }
 
   const execOptions = {
@@ -242,7 +269,13 @@ async function runGeminiPrompt(prompt, options) {
   // Claude's allowedTools are read-only patterns (`Bash(git log:*)`, `Read`, `Grep`).
   // Gemini does not honour the same patterns, so we map any presence of an
   // allowedTools restriction to Gemini's `plan` approval mode (read-only).
-  if (Array.isArray(allowedTools) && allowedTools.length > 0) {
+  //
+  // Gated on the array *existing*, not on it being non-empty: `allowedTools: []`
+  // means "no tools at all" — the most restrictive request a caller can make —
+  // and a `.length > 0` test silently turned that into no sandbox at all.
+  // `buildSnapshotSummary` in notifier.js passes `[]` while feeding the model
+  // org-derived text, which is exactly where prompt injection would land.
+  if (Array.isArray(allowedTools)) {
     args.unshift('--approval-mode', 'plan');
   }
   const result = await execa('gemini', args, execOptions);
@@ -263,8 +296,10 @@ async function runOpenAiPrompt(prompt, options) {
   const execOptions = { cwd, reject: false, timeout: 300_000 };
   if (interactive) execOptions.stdio = 'inherit';
   const args = [];
-  // Mirror Gemini: read-only sandbox when caller restricted tools.
-  if (Array.isArray(allowedTools) && allowedTools.length > 0) {
+  // Mirror Gemini: read-only sandbox when caller restricted tools — including
+  // an empty restriction. Without this, `allowedTools: []` dropped `-s read-only`
+  // and codex ran in its default workspace-write sandbox. See runGeminiPrompt.
+  if (Array.isArray(allowedTools)) {
     args.push('-s', 'read-only');
   }
   args.push(prompt);
@@ -276,9 +311,17 @@ async function runOpenAiPrompt(prompt, options) {
 
 /**
  * Build the request headers for an OpenAI-compatible endpoint.
+ *
+ * `ai.headers` holds literal values; `ai.headersEnv` names the env vars holding
+ * them, so a gateway token stays out of `.sfdt/config.json` — the same contract
+ * `ai.apiKeyEnv` already follows. Throws (naming the variable) if a named env
+ * var is unset, rather than calling the endpoint unauthenticated.
  */
 function buildHttpHeaders(httpCfg) {
-  const headers = { 'Content-Type': 'application/json', ...httpCfg.headers };
+  const headers = {
+    'Content-Type': 'application/json',
+    ...resolveEnvHeaders(httpCfg.headers, httpCfg.headersEnv, 'ai.headersEnv'),
+  };
   if (httpCfg.apiKey) headers.Authorization = `Bearer ${httpCfg.apiKey}`;
   return headers;
 }

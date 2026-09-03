@@ -3,11 +3,14 @@
 // not preferences. zod validation surfaces corrupt writes as typed errors.
 
 import { z } from 'zod';
+import { isEnabledByDefault } from './feature-defaults.js';
+import { storageGet, storageSet, onStorageChange } from './storage.js';
 
 export const SettingsSchema = z.object({
-  // Undefined entries = "enabled by default" (each feature's manifest carries
-  // its own enabledByDefault). Legacy camelCase keys are honoured via
-  // LEGACY_FEATURE_ID_MAP.
+  // Only ids the user has explicitly toggled appear here. An absent entry falls
+  // back to the feature's own manifest `enabledByDefault` (see
+  // lib/feature-defaults.ts) — NOT a blanket "on". Legacy camelCase keys are
+  // honoured via LEGACY_FEATURE_ID_MAP.
   features: z.record(z.string(), z.boolean()).default({}),
 
   // The four blocks below predate the registry-driven options page and
@@ -34,7 +37,7 @@ export const SettingsSchema = z.object({
   // @deprecated — superseded by registerSettingsShape('api-name-generator', …).
   apiNameGenerator: z
     .object({
-      namingPattern: z.enum(['Snake_Case', 'PascalCase', 'camelCase']).default('Snake_Case'),
+      namingPattern: z.enum(['Snake_Case', 'PascalCase', 'camelCase']).default('camelCase'),
     })
     .default({}),
 
@@ -50,6 +53,33 @@ export const SettingsSchema = z.object({
       enabled: z.boolean().default(false),
     })
     .default({}),
+
+  // Local "Recent activity" log shown on the Workspace Overview (lib/activity-log.ts).
+  // A global UI preference like telemetry/theme, not a kill-switchable content
+  // feature. Defaults ON because it backs a visible panel — off, the Overview
+  // ships permanently empty and nobody discovers it. Unlike telemetry (pure
+  // counters) this store can contain Salesforce data: a SOQL statement's WHERE
+  // clause. That's why `resource` is truncated at the write boundary, the log is
+  // bounded and clearable, and this switch exists. See PRIVACY.md.
+  activityLog: z
+    .object({
+      enabled: z.boolean().default(true),
+    })
+    .default({}),
+
+  // Global UI preference (P0-2 dark mode) — like telemetry/bridge, a top-level
+  // app setting, not a per-feature/kill-switchable content feature. 'auto'
+  // follows the OS (prefers-color-scheme); 'light'/'dark' override it.
+  theme: z.enum(['light', 'dark', 'auto']).default('auto'),
+
+  // Where injected tools open by default when triggered from a Salesforce page
+  // (P2-3 PR-2). 'modal' = the classic centered overlay (unchanged default, so
+  // nothing changes unless opted in); 'panel' = prefer the docked side panel.
+  // A global UI preference like `theme` — not a per-feature/kill-switchable one.
+  // Honoured in this PR by the toolbar popup (it promotes "Open side panel" to
+  // the primary action when set to 'panel'); deep present-view routing of an
+  // on-page tool straight into the open panel is a follow-up.
+  defaultSurface: z.enum(['modal', 'panel']).default('modal'),
 
   // Bridge config. `token` is the bearer credential the extension presents
   // to the sfdt CLI's localhost server (/api/bridge/*) and to the native
@@ -69,6 +99,14 @@ export const SettingsSchema = z.object({
       localhostPort: z.number().int().positive().default(7654),
     })
     .default({}),
+
+  // User-defined command-palette shortcuts (P2-2). A global preference like
+  // theme/bridge — NOT a per-feature/kill-switchable content feature. `url` is
+  // validated at the z.string().url() boundary so a malformed entry is rejected
+  // on save rather than opened; the options page also enforces unique `name`s.
+  customShortcuts: z
+    .array(z.object({ name: z.string(), url: z.string().url() }))
+    .default([]),
 });
 
 export type Settings = z.infer<typeof SettingsSchema> & {
@@ -82,6 +120,20 @@ const LEGACY_FEATURE_ID_MAP: Record<string, string> = {
   scheduledFlowExplorer: 'scheduled-flow-explorer',
 };
 
+/**
+ * Effective enablement for a feature, ignoring the remote kill switch (callers
+ * layer that on top — see the `InitGate` in lib/feature-registry.ts).
+ *
+ * Precedence, highest first:
+ *   1. An explicit stored preference under the canonical kebab-case id.
+ *   2. An explicit stored preference under a legacy camelCase id.
+ *   3. The feature manifest's `enabledByDefault` (defaulting to true when the
+ *      manifest omits it, or when the id is unknown).
+ *
+ * A user's choice always beats the manifest default, in BOTH directions: a
+ * feature the user switched off stays off even if it ships on by default, and a
+ * feature the user switched on stays on even if it ships off by default.
+ */
 export function isFeatureEnabled(settings: Settings, featureId: string): boolean {
   if (Object.prototype.hasOwnProperty.call(settings.features, featureId)) {
     return settings.features[featureId] !== false;
@@ -91,7 +143,8 @@ export function isFeatureEnabled(settings: Settings, featureId: string): boolean
       return settings.features[legacy] !== false;
     }
   }
-  return true;
+  // No stored preference — the manifest decides.
+  return isEnabledByDefault(featureId);
 }
 
 const STORAGE_KEY = 'sfdt.settings';
@@ -136,15 +189,11 @@ function defaultSettings(): Settings {
 }
 
 async function readRaw(): Promise<unknown> {
-  return new Promise((resolve) => {
-    chrome.storage.local.get(STORAGE_KEY, (result) => resolve(result?.[STORAGE_KEY]));
-  });
+  return storageGet(STORAGE_KEY);
 }
 
 async function writeRaw(value: Settings): Promise<void> {
-  return new Promise((resolve) => {
-    chrome.storage.local.set({ [STORAGE_KEY]: value }, () => resolve());
-  });
+  await storageSet(STORAGE_KEY, value);
 }
 
 export async function loadSettings(): Promise<Settings> {
@@ -172,6 +221,10 @@ export async function patchSettings(patch: Partial<Settings>): Promise<Settings>
   for (const key of Object.keys(patch) as Array<keyof Settings>) {
     const a = current[key];
     const b = patch[key];
+    // Arrays (e.g. customShortcuts) replace wholesale — spread-merging two arrays
+    // yields an index-keyed object, which fails schema validation. Only plain
+    // objects (bridge, telemetry, …) merge one level deep.
+    if (Array.isArray(a) || Array.isArray(b)) continue;
     if (typeof a === 'object' && a !== null && typeof b === 'object' && b !== null) {
       (next as Record<string, unknown>)[key] = { ...a, ...b };
     }
@@ -182,24 +235,17 @@ export async function patchSettings(patch: Partial<Settings>): Promise<Settings>
 
 // Returns an unsubscribe function.
 export function onSettingsChange(callback: (settings: Settings) => void): () => void {
-  const listener = (
-    changes: Record<string, chrome.storage.StorageChange>,
-    namespace: string,
-  ): void => {
-    if (namespace !== 'local') return;
-    if (!changes[STORAGE_KEY]) return;
+  return onStorageChange(STORAGE_KEY, (newValue) => {
     // Use the composed schema (same as loadSettings/saveSettings) so dynamically
     // registered featureSettings.<id> entries survive a storage round-trip. The
     // base SettingsSchema would strip them, silently clearing per-feature
     // preferences on every other tab's onChanged fire.
-    const next = getComposedSchema().safeParse(changes[STORAGE_KEY].newValue ?? {});
+    const next = getComposedSchema().safeParse(newValue ?? {});
     if (next.success) {
       _cache = next.data as Settings;
       callback(next.data as Settings);
     }
-  };
-  chrome.storage.onChanged.addListener(listener);
-  return () => chrome.storage.onChanged.removeListener(listener);
+  });
 }
 
 export function _clearSettingsCacheForTests(): void {

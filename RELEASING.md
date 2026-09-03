@@ -45,6 +45,7 @@ so a previously failed publish **self-heals** on the next push to `main`. The `p
 4. Creates the GitHub Release (`--generate-notes`).
 5. Bumps the Homebrew tap (`scoobydrew83/homebrew-sfdt`, `Formula/sfdt.rb` url + sha256). Needs the `HOMEBREW_TAP_TOKEN` fine-grained PAT and runs `continue-on-error` — a failure is a yellow step, not a red run. Check it; bump the tap manually if it skipped. The tap repo is the single source of truth for the formula.
 6. The downstream `docker` job calls the reusable `docker-publish.yml` via `workflow_call` in the **same run** (a `GITHUB_TOKEN`-created Release doesn't fire downstream workflows), pushing `ghcr.io/scoobydrew83/sfdt:X.Y.Z` + `:latest`. Re-publish a version on demand via `workflow_dispatch` with the version input.
+7. Syncs the standalone skills pack repo (`scoobydrew83/sfdt-skills`, backs `npx skills add`) by running `sfdt skills export --target pack`, which regenerates `skills/` + `manifest.json` **and bumps the README "Synced from `@sfdt/cli` vX.Y.Z" footer from `package.json`** so it can't drift (harness H-014). Needs the `SKILLS_PACK_TOKEN` fine-grained PAT and runs `continue-on-error` — a downstream distribution sync must never fail a published release. To sync by hand, run `sfdt skills export --target pack --out ../sfdt-skills` (the footer bump is in the command, not the CI job).
 
 A prerelease version (`X.Y.Z-*`) on `main` **fails the job** by design — prereleases publish from `develop`.
 
@@ -70,19 +71,77 @@ The dist-tag is removed and the versions deprecated automatically when the PR cl
 Only if CI is down or a publish job is unrecoverable. Replicate the job's exact order:
 
 ```bash
-git checkout main && git pull && npm ci
+git checkout main && git pull --ff-only public main && npm ci
 npm run build:gui
 npm publish --workspace=@sfdt/flow-core --provenance --access public
 npm publish --provenance --access public                      # @sfdt/cli
 npm publish --workspace=@sfdt/plugin --provenance --access public
-git tag vX.Y.Z && git push --tags
-git tag -f v0 vX.Y.Z && git push -f origin v0                 # floating action tag
-gh release create vX.Y.Z --generate-notes
+git tag vX.Y.Z && git push public vX.Y.Z
+git tag -f v0 vX.Y.Z && git push -f public v0                 # floating action tag
+gh release create vX.Y.Z --repo scoobydrew83/sfdt --generate-notes
 ```
+
+> Everything published ships from the `public` remote — check `git remote -v`
+> before pushing tags. Never `git push --tags`: it pushes every local tag, not
+> just the release you meant.
 
 Then bump the Homebrew tap manually (`shasum -a 256` of the npm tarball → update the tap repo)
 and dispatch `docker-publish.yml` with the version. Prefer letting CI self-heal on the next
 push to `main` over doing any of this by hand.
+
+### Why `prepublishOnly` does not run the test suite
+
+`prepublishOnly` is `npm run lint && npm run check:all-contracts` — deliberately **not**
+`npm test`.
+
+Both `publish` and `publish-beta` declare `needs: [test, gui-build]`, so the full suite is
+already a hard gate that must pass before either job starts. Re-running all ~5,200 tests inside
+`npm publish` added no new signal — it only added a second opportunity for an order-dependent
+test to flake, at the worst possible moment: *after* the version-bump commit has merged to
+`main`, where a failure leaves a tagged release with nothing on npm.
+
+That is not hypothetical. The `test/lib/gui-server-*` suites are **a single flake class**, not
+a fixed list of two or three files. Measured 2026-08-25 on a clean `develop`: six consecutive
+`npx vitest run --project cli` runs produced **three failures**, each in a different file.
+Confirmed members so far — `bridge-routes-extra`, `gui-server-routes`, `gui-server-routes3`,
+`gui-server-routes6`, `gui-server-routes8`, `gui-server-run-endpoints` — and the list should be
+read as "the gui-server route suites", not as an enumeration.
+
+The symptoms vary, which is why this was previously mistaken for separate defects:
+
+| Symptom | Example |
+|---|---|
+| Status assertion vs. a legitimate 403 | `bridge-routes-extra`, `gui-server-routes3` |
+| `socket hang up` on an SSE route | `gui-server-routes8` — `POST /api/pull` |
+| 5s timeout | `gui-server-routes` — `GET /api/audit` |
+| Wrong snapshot state (`expected 404 to be 204`) | `gui-server-routes6` — `GET /api/flow/graph` |
+| Whole-file cascade (8+ tests) | `gui-server-run-endpoints` |
+
+Two things narrow the cause (sfdt-private#8):
+
+- **It is not rate-limit bleed.** `apiLimiter` and `csrfLimiter` are created per-`createServer()`
+  call (`src/lib/gui-server/index.js:147-148`), so limiter state cannot cross files.
+- **It scales with concurrency.** `npx vitest run --project cli` fails *more often* (~50%) than
+  the full `npm test` across all seven projects, because the cli project alone gets more
+  workers. That points at shared state between gui-server suites running concurrently in the
+  same pool — mocked-`fs` module state or port reuse — not at any one test's logic.
+
+Reproduce with:
+
+```bash
+for i in 1 2 3 4 5 6; do npx vitest run --project cli 2>&1 | grep -E '^ *(Test Files|Tests) '; done
+```
+
+The product fails *safe* in every observed case — these are test-isolation defects, not product
+defects — but any of them could have failed a publish.
+
+What replaced it is deterministic and catches things the test job does not: `check:all-contracts`
+fails on catalog drift (which would otherwise ship a `generated/` snapshot that disagrees with
+the code), license-string inconsistency, Node-version claims, and package-internal path
+resolution. `prepack` still runs `build:gui`, so the tarball contents are unaffected.
+
+Do not "restore" `npm test` here without first fixing the flakes and explaining what new signal
+the second run provides.
 
 ## 2. Pre-release gates
 
@@ -94,6 +153,7 @@ All on the release ref, before the release PR merges:
 - [ ] **API-version registry current** — when Salesforce has shipped a new GA release since the last sfdt release, curate it in `src/lib/data/api-version-registry.json` (facts only from the official release notes; empty change lists are fine, wrong facts are not). `test/lib/api-version-registry.test.js` fails automatically when the registry falls behind the GA version.
 - [ ] `npm run build:gui`, `npm run build:ext`, `npm run build:plugin` succeed.
 - [ ] Version-bump commit includes a synced lockfile: `npm install --package-lock-only`, stage `package-lock.json` — or CI's `npm ci` fails on the release commit.
+- [ ] **`@sfdt/flow-core` bumped at its OWN semver level, not the CLI's.** flow-core has no standalone trigger (§1) — it rides the CLI's release commit — so a patch-level CLI release will silently republish it as a patch even when it gained public API. Diff `packages/flow-core/src/index.ts` against the last released tag: any **new export** is a MINOR bump for flow-core (independently of what the CLI is doing), a **changed or removed** export is MAJOR. Move consumer ranges (`extension/`, `vscode/`, `packages/plugin/`, root) to the new `^` range in the same commit.
 - [ ] `/pre-release-cli-test` run — smoke-tests `--help` for every registered command, derived from the Commander tree (never a hardcoded list or count).
 - [ ] `/pre-release-security` run if anything outside docs/tests changed.
 - [ ] `/pre-release-ui-test` run if anything in `gui/` changed.
@@ -109,19 +169,37 @@ Releases promote `develop` to `main` **wholesale** — CLI, flow-core, plugin, e
 VS Code together. Never cut a side release branch and never cherry-pick a subset; both
 re-drift the branches.
 
-1. Land the version bump + CHANGELOG + lockfile sync on `develop` (normal PR).
-2. Open the promote PR `develop → main`. Merge it as a **merge commit — never squash**. Squashing rewrites the commits, so `develop` and `main` permanently disagree and every later PR shows CONFLICTING.
+Releases ship from the `public` remote (`scoobydrew83/sfdt`). A `pre-push` hook
+rejects anything but `develop`, `main`, and `v*`/`ext-v*`/`vscode-v*` tags going
+there, so there is no side release branch — `develop → main` is the only path
+into `main`.
+
+1. Land the version bump + CHANGELOG + lockfile sync on `develop`, then publish it:
+
+   ```bash
+   git pull --ff-only public develop
+   git push public develop
+   ```
+
+2. Open the promote PR `develop → main` **on public**. Merge it as a **merge commit — never squash**. Squashing rewrites the commits, so `develop` and `main` permanently disagree and every later PR shows CONFLICTING.
+
+   ```bash
+   gh pr create --repo scoobydrew83/sfdt --base main --head develop
+   ```
+
 3. Fast-forward `develop` back onto `main` so both sit at the same commit:
 
    ```bash
-   git checkout develop && git pull
-   git merge --ff-only origin/main && git push
+   git checkout develop && git pull --ff-only public develop
+   git merge --ff-only public/main
+   git push public develop
    ```
 
-4. Verify:
+4. Verify — against the `public` refs, which are the ones that shipped:
 
    ```bash
-   git rev-list --left-right --count main...develop   # must print: 0	0
+   git fetch public
+   git rev-list --left-right --count public/main...public/develop   # must print: 0	0
    ```
 
 **The release is not done until that check reads 0/0.** In v0.17.0 the promote step was
@@ -192,8 +270,11 @@ publish flow-core at the required version immediately, then verify
 ### Floating Action tag (`v0`) points at a broken release
 
 ```bash
-git tag -f v0 vX.Y.(Z-1) && git push -f origin v0    # back to last-good
+git tag -f v0 vX.Y.(Z-1) && git push -f public v0    # back to last-good
 ```
+
+Push to `public` — consumers resolve `v0` from the published repo, so moving the
+tag anywhere else leaves the broken release live.
 
 Leave the immutable `vX.Y.Z` tag alone. Ship a patch release; its publish job moves `v0`
 forward again.

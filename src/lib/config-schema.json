@@ -35,6 +35,7 @@
         "baseURL": { "type": "string" },
         "apiKeyEnv": { "type": "string" },
         "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+        "headersEnv": { "type": "object", "additionalProperties": { "type": "string" } },
         "timeoutMs": { "type": "number" },
         "agent": {
           "type": "object",
@@ -82,6 +83,7 @@
               "urlEnv": { "type": "string" },
               "format": { "type": "string", "enum": ["json", "loki"] },
               "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+              "headersEnv": { "type": "object", "additionalProperties": { "type": "string" } },
               "severityThreshold": { "type": "string", "enum": ["ok", "warn", "error", "fail"] },
               "events": { "type": "array", "items": { "type": "string" } },
               "from": { "type": "string" },
@@ -193,6 +195,10 @@
       "additionalProperties": false,
       "properties": {
         "auditTrailLookbackDays": { "type": "integer", "minimum": 1 },
+        "auditTrailMaxRows": { "type": "integer", "minimum": 1 },
+        "auditTrailVelocityWindowHours": { "type": "integer", "minimum": 1 },
+        "auditTrailVelocityFactor": { "type": "number", "minimum": 1 },
+        "auditTrailVelocityMinEvents": { "type": "integer", "minimum": 1 },
         "licenseWarnThreshold": { "type": "number", "minimum": 0, "maximum": 1 },
         "inactiveUserDays": { "type": "integer", "minimum": 1 },
         "minApiVersion": { "type": "number", "minimum": 1 },
@@ -200,19 +206,6 @@
         "fieldDescriptionMaxMissing": { "type": "integer", "minimum": 0 },
         "connectedAppFlagPermissive": { "type": "boolean" },
         "soapLoginLookbackDays": { "type": "integer", "minimum": 1 }
-      }
-    },
-    "quality": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "analyzer": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "allowLegacyV4": { "type": "boolean" }
-          }
-        }
       }
     },
     "monitoring": {
@@ -243,7 +236,23 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "dir": { "type": "string" }
+        "dir": { "type": "string" },
+        "bulk": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "waitMinutes": { "type": "integer", "minimum": 0 },
+            "lineEnding": { "type": "string", "enum": ["LF", "CRLF"] }
+          }
+        }
+      }
+    },
+    "soql": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "defaultLimit": { "type": "integer", "minimum": 1 },
+        "maxLimit": { "type": "integer", "minimum": 1 }
       }
     },
     "scratch": {

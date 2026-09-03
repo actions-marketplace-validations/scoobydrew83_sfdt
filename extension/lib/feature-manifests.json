@@ -87,6 +87,24 @@
     "bridgeRequired": false
   },
   {
+    "id": "command-palette",
+    "name": "Command Palette",
+    "contexts": [
+      "setup_flows",
+      "flow_details",
+      "flow_builder",
+      "compare_flows",
+      "flow_trigger_explorer",
+      "setup_other",
+      "record_page",
+      "none"
+    ],
+    "enabledByDefault": true,
+    "workspace": false,
+    "sideButton": false,
+    "bridgeRequired": false
+  },
+  {
     "id": "comparison-exporter",
     "name": "Comparison Exporter",
     "contexts": [
@@ -95,6 +113,17 @@
     "enabledByDefault": true,
     "workspace": false,
     "sideButton": true,
+    "bridgeRequired": false
+  },
+  {
+    "id": "context-menu-inspect",
+    "name": "Right-click \"Inspect this record\"",
+    "contexts": [
+      "record_page"
+    ],
+    "enabledByDefault": true,
+    "workspace": false,
+    "sideButton": false,
     "bridgeRequired": false
   },
   {
@@ -133,6 +162,19 @@
       "setup_other",
       "flow_builder",
       "flow_trigger_explorer"
+    ],
+    "enabledByDefault": true,
+    "workspace": true,
+    "sideButton": true,
+    "bridgeRequired": false
+  },
+  {
+    "id": "deploy-status",
+    "name": "Deployment Status",
+    "contexts": [
+      "workspace",
+      "setup_other",
+      "setup_flows"
     ],
     "enabledByDefault": true,
     "workspace": true,
@@ -189,6 +231,20 @@
       "flow_builder",
       "flow_trigger_explorer",
       "record_page"
+    ],
+    "enabledByDefault": true,
+    "workspace": true,
+    "sideButton": true,
+    "bridgeRequired": false
+  },
+  {
+    "id": "field-impact",
+    "name": "Field Impact Analysis",
+    "contexts": [
+      "record_page",
+      "setup_other",
+      "setup_flows",
+      "workspace"
     ],
     "enabledByDefault": true,
     "workspace": true,
@@ -275,7 +331,7 @@
       "record_page"
     ],
     "enabledByDefault": true,
-    "workspace": true,
+    "workspace": false,
     "sideButton": true,
     "bridgeRequired": false
   },
@@ -347,20 +403,6 @@
     "bridgeRequired": true
   },
   {
-    "id": "org-health-live",
-    "name": "Org Health (Live)",
-    "contexts": [
-      "setup_flows",
-      "setup_other",
-      "flow_builder",
-      "flow_trigger_explorer"
-    ],
-    "enabledByDefault": true,
-    "workspace": true,
-    "sideButton": true,
-    "bridgeRequired": false
-  },
-  {
     "id": "org-limits",
     "name": "Org Limits",
     "contexts": [
@@ -399,6 +441,21 @@
     "bridgeRequired": false
   },
   {
+    "id": "record-delete",
+    "name": "Delete records (opt-in)",
+    "contexts": [
+      "setup_flows",
+      "setup_other",
+      "flow_builder",
+      "flow_trigger_explorer",
+      "record_page"
+    ],
+    "enabledByDefault": false,
+    "workspace": false,
+    "sideButton": false,
+    "bridgeRequired": false
+  },
+  {
     "id": "rest-explore",
     "name": "REST API Explorer",
     "contexts": [
@@ -432,6 +489,19 @@
     ],
     "enabledByDefault": true,
     "workspace": false,
+    "sideButton": true,
+    "bridgeRequired": false
+  },
+  {
+    "id": "schema-browser",
+    "name": "Schema Browser",
+    "contexts": [
+      "record_page",
+      "setup_other",
+      "workspace"
+    ],
+    "enabledByDefault": true,
+    "workspace": true,
     "sideButton": true,
     "bridgeRequired": false
   },
@@ -475,6 +545,34 @@
     "bridgeRequired": false
   },
   {
+    "id": "soql-bulk-delete",
+    "name": "Bulk delete from SOQL results",
+    "contexts": [
+      "setup_flows",
+      "setup_other",
+      "flow_builder",
+      "flow_trigger_explorer"
+    ],
+    "enabledByDefault": false,
+    "workspace": false,
+    "sideButton": false,
+    "bridgeRequired": false
+  },
+  {
+    "id": "soql-nl-generate",
+    "name": "Generate SOQL from a description (AI)",
+    "contexts": [
+      "setup_flows",
+      "setup_other",
+      "flow_builder",
+      "flow_trigger_explorer"
+    ],
+    "enabledByDefault": false,
+    "workspace": false,
+    "sideButton": false,
+    "bridgeRequired": true
+  },
+  {
     "id": "soql-runner",
     "name": "SOQL Query Runner",
     "contexts": [
@@ -497,6 +595,19 @@
     ],
     "enabledByDefault": true,
     "workspace": false,
+    "sideButton": true,
+    "bridgeRequired": false
+  },
+  {
+    "id": "trace-flags",
+    "name": "Trace Flags",
+    "contexts": [
+      "workspace",
+      "setup_other",
+      "setup_flows"
+    ],
+    "enabledByDefault": true,
+    "workspace": true,
     "sideButton": true,
     "bridgeRequired": false
   },

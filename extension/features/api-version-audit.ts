@@ -1,28 +1,45 @@
 import { releaseFromVersionList, ORG_HEALTH_THRESHOLDS, type OrgReleaseInfo } from '@sfdt/flow-core';
-import { isFeatureEnabled, loadSettings, onSettingsChange } from '../lib/settings.js';
 import type { Feature } from '../lib/feature-registry.js';
 import { CONTEXTS } from '../lib/context-detector.js';
-import { waitForTabBar } from '../lib/setup-tab-bar.js';
 import { getSalesforceApi, type SalesforceApiClient } from '../lib/salesforce-api.js';
+import { presentView, type ViewHandle } from '../ui/present-view.js';
 
-// An interactive pill in the Setup tab strip auditing the org's API-version
-// spread: org max API version + release (via /services/data, same flow-core
-// reduction as the release badge) plus per-type ApiVersion histograms from the
-// Tooling API. "Behind" = components below flow-core's minApiVersionFloor, so
-// the banding matches the CLI's org-health checks. Clicking the pill toggles a
-// small histogram panel.
+// An org API-version audit, launched on demand from the ⚡ menu / command
+// palette (no always-on Setup-strip pill). Reports the org max API version +
+// release (via /services/data, same flow-core reduction as the release badge)
+// plus per-type ApiVersion histograms from the Tooling API. "Behind" =
+// components below flow-core's minApiVersionFloor, so the banding matches the
+// CLI's org-health checks. Opens as a Workspace tab or a page modal.
+//
+// Each histogram bucket carries the component NAMES at that version (the
+// queries select a name field, so this costs no extra round-trip). Below-floor
+// buckets render as disclosure buttons that expand to the name list — the
+// "which classes are actually behind?" answer the CLI already gives via
+// `sfdt versions` outliers.
 
-const AUDIT_CLASS = 'sfdt-api-version-audit';
 const PANEL_CLASS = 'sfdt-api-version-audit-panel';
-const BEHIND_COLOUR = '#fe9339'; // amber — matches org-health's amber band
-const OK_COLOUR = '#706e6b'; // neutral grey
+// Fills/bars use the base token; TEXT uses the foreground variant — a fill
+// token as .style.color renders low-contrast in dark (see extension CLAUDE.md).
+const BEHIND_FILL = 'var(--sfdt-color-warning)';
+const BEHIND_TEXT = 'var(--sfdt-color-warning-text)';
 
 interface ApiVersionRow {
   ApiVersion?: number | null;
+  // Name shape varies by type: Name (Apex), DeveloperName (LWC/Aura),
+  // Definition.DeveloperName (Flow).
+  Name?: string | null;
+  DeveloperName?: string | null;
+  Definition?: { DeveloperName?: string | null } | null;
 }
 
-/** version → count, oldest first. */
-export type VersionHistogram = ReadonlyArray<readonly [number, number]>;
+/** One API version and the components sitting on it. `names.length` is the count. */
+export interface VersionBucket {
+  version: number;
+  names: string[];
+}
+
+/** Buckets oldest version first. */
+export type VersionHistogram = ReadonlyArray<VersionBucket>;
 
 export interface TypeDistribution {
   label: string;
@@ -35,28 +52,49 @@ export interface AuditData {
 }
 
 const TYPE_QUERIES: ReadonlyArray<{ label: string; soql: string }> = [
-  { label: 'Apex Classes', soql: 'SELECT ApiVersion FROM ApexClass WHERE NamespacePrefix = null' },
-  { label: 'Apex Triggers', soql: 'SELECT ApiVersion FROM ApexTrigger WHERE NamespacePrefix = null' },
-  { label: 'Flows', soql: "SELECT ApiVersion FROM Flow WHERE Status = 'Active'" },
+  { label: 'Apex Classes', soql: 'SELECT Name, ApiVersion FROM ApexClass WHERE NamespacePrefix = null' },
+  { label: 'Apex Triggers', soql: 'SELECT Name, ApiVersion FROM ApexTrigger WHERE NamespacePrefix = null' },
+  { label: 'Flows', soql: "SELECT Definition.DeveloperName, ApiVersion FROM Flow WHERE Status = 'Active'" },
+  {
+    label: 'Lightning Web Components',
+    soql: 'SELECT DeveloperName, ApiVersion FROM LightningComponentBundle WHERE NamespacePrefix = null',
+  },
+  {
+    label: 'Aura Components',
+    soql: 'SELECT DeveloperName, ApiVersion FROM AuraDefinitionBundle WHERE NamespacePrefix = null',
+  },
 ];
 
-/** Aggregate raw ApiVersion rows into a version→count histogram, oldest first. */
+/** The component name across the three Tooling row shapes. */
+function rowName(row: ApiVersionRow): string {
+  const raw = row?.Name ?? row?.DeveloperName ?? row?.Definition?.DeveloperName;
+  return typeof raw === 'string' && raw.trim() ? raw : '(unknown)';
+}
+
+/**
+ * Aggregate raw rows into version buckets, oldest first, names sorted within
+ * each bucket. Rows without a usable ApiVersion are skipped.
+ */
 export function aggregateVersions(rows: ReadonlyArray<ApiVersionRow>): VersionHistogram {
-  const counts = new Map<number, number>();
+  const buckets = new Map<number, string[]>();
   for (const row of rows) {
     const v = row?.ApiVersion;
     if (typeof v !== 'number' || !Number.isFinite(v)) continue;
-    counts.set(v, (counts.get(v) ?? 0) + 1);
+    const names = buckets.get(v);
+    if (names) names.push(rowName(row));
+    else buckets.set(v, [rowName(row)]);
   }
-  return [...counts.entries()].sort((a, b) => a[0] - b[0]);
+  return [...buckets.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([version, names]) => ({ version, names: names.sort((a, b) => a.localeCompare(b)) }));
 }
 
 /** Components with an ApiVersion below flow-core's minApiVersionFloor. */
 export function countBehind(types: ReadonlyArray<TypeDistribution>): number {
   let behind = 0;
   for (const t of types) {
-    for (const [version, count] of t.versions) {
-      if (version < ORG_HEALTH_THRESHOLDS.minApiVersionFloor) behind += count;
+    for (const bucket of t.versions) {
+      if (bucket.version < ORG_HEALTH_THRESHOLDS.minApiVersionFloor) behind += bucket.names.length;
     }
   }
   return behind;
@@ -108,76 +146,132 @@ async function fetchAuditData(api: SalesforceApiClient): Promise<AuditData | nul
 function buildPanel(doc: Document, data: AuditData): HTMLDivElement {
   const panel = doc.createElement('div');
   panel.className = PANEL_CLASS;
+  // Modal/tab-pane content: the presenter (present-view) supplies the card
+  // chrome, so this is a plain flex:1 scroll body rather than a floating pill
+  // dropdown.
   panel.style.cssText = [
-    'position: absolute',
-    'top: 100%',
-    'right: 0',
-    'z-index: 99999',
-    'background: #fff',
-    'border: 1px solid #d8dde6',
-    'border-radius: 4px',
-    'box-shadow: 0 2px 8px rgba(0,0,0,0.15)',
-    'padding: 10px 12px',
-    'min-width: 240px',
-    'max-height: 380px',
+    'flex: 1',
     'overflow-y: auto',
-    'font-size: 12px',
-    'color: #16325c',
+    'padding: 12px 16px',
+    'font-size: 13px',
+    'color: var(--sfdt-color-text-strong)',
     'text-align: left',
-    'white-space: nowrap',
   ].join('; ');
 
+  const summary = doc.createElement('div');
+  summary.classList.add('sfdt-subhead');
+  summary.textContent = describeAuditPill(data).text;
+  panel.appendChild(summary);
+
   const floor = ORG_HEALTH_THRESHOLDS.minApiVersionFloor;
+  let listId = 0; // unique aria-controls targets within this panel
   for (const t of data.types) {
     const heading = doc.createElement('div');
-    heading.style.cssText = 'font-weight: 700; margin: 6px 0 4px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.02em; color: #54698d;';
+    heading.classList.add('sfdt-caps', 'sfdt-below');
     heading.textContent = t.label;
     panel.appendChild(heading);
 
     if (t.versions.length === 0) {
       const empty = doc.createElement('div');
-      empty.style.cssText = 'color: #54698d; font-style: italic;';
+      empty.style.cssText = 'color: var(--sfdt-color-text-weak); font-style: italic;';
       empty.textContent = 'none';
       panel.appendChild(empty);
       continue;
     }
 
-    const max = Math.max(...t.versions.map(([, count]) => count));
-    for (const [version, count] of t.versions) {
-      const below = version < floor;
-      const row = doc.createElement('div');
+    const max = Math.max(...t.versions.map((b) => b.names.length));
+    for (const bucket of t.versions) {
+      const below = bucket.version < floor;
+      // Below-floor buckets are expandable (native <button>, aria-expanded,
+      // labelled) so the user can see WHICH components are behind. On-floor
+      // buckets stay inert — nothing to action there.
+      const row = doc.createElement(below ? 'button' : 'div');
       row.className = `${PANEL_CLASS}-row`;
       row.style.cssText = [
         'display: flex',
         'align-items: center',
         'gap: 8px',
         'padding: 1px 4px',
-        below ? `color: ${BEHIND_COLOUR}; font-weight: 700; background: #fef4ec` : '',
+        'width: 100%',
+        'box-sizing: border-box',
+        'text-align: left',
+        'font: inherit',
+        below
+          ? `color: ${BEHIND_TEXT}; font-weight: 700; background: var(--sfdt-color-warning-bg-5); border: 0; border-radius: 2px; cursor: pointer`
+          : 'background: none; border: 0',
       ].join('; ');
-      if (below) row.dataset['belowFloor'] = 'true';
+
+      const caret = doc.createElement('span');
+      caret.setAttribute('aria-hidden', 'true');
+      caret.style.cssText = 'width: 10px; flex: 0 0 auto;';
+      caret.textContent = below ? '▸' : '';
 
       const label = doc.createElement('span');
       label.style.cssText = 'width: 36px; flex: 0 0 auto;';
-      label.textContent = `v${version}`;
+      label.textContent = `v${bucket.version}`;
       const bar = doc.createElement('span');
       bar.style.cssText = [
         'display: inline-block',
         'height: 8px',
         'border-radius: 2px',
-        `width: ${Math.max(4, Math.round((count / max) * 80))}px`,
-        `background: ${below ? BEHIND_COLOUR : '#1589ee'}`,
+        `width: ${Math.max(4, Math.round((bucket.names.length / max) * 80))}px`,
+        `background: ${below ? BEHIND_FILL : 'var(--sfdt-color-info)'}`,
       ].join('; ');
       const countEl = doc.createElement('span');
-      countEl.textContent = String(count);
-      row.append(label, bar, countEl);
-      panel.appendChild(row);
+      countEl.textContent = String(bucket.names.length);
+      row.append(caret, label, bar, countEl);
+
+      if (!below) {
+        panel.appendChild(row);
+        continue;
+      }
+
+      row.dataset['belowFloor'] = 'true';
+      (row as HTMLButtonElement).type = 'button';
+      listId += 1;
+      const namesId = `${PANEL_CLASS}-names-${listId}`;
+      const n = bucket.names.length;
+      row.setAttribute('aria-expanded', 'false');
+      row.setAttribute('aria-controls', namesId);
+      row.setAttribute(
+        'aria-label',
+        `${t.label}: ${n} component${n === 1 ? '' : 's'} on API v${bucket.version}, below the v${floor} floor. Show names.`,
+      );
+
+      const names = doc.createElement('ul');
+      names.id = namesId;
+      names.className = `${PANEL_CLASS}-names`;
+      names.hidden = true;
+      names.style.cssText = [
+        'margin: 2px 0 6px 54px',
+        'padding: 0',
+        'list-style: none',
+        'font-weight: 400',
+        'font-size: 12px',
+        'color: var(--sfdt-color-text-weak)',
+      ].join('; ');
+      for (const name of bucket.names) {
+        const li = doc.createElement('li');
+        li.classList.add('sfdt-prose', 'sfdt-flush-x');
+        li.textContent = name;
+        names.appendChild(li);
+      }
+
+      row.addEventListener('click', () => {
+        const open = row.getAttribute('aria-expanded') === 'true';
+        row.setAttribute('aria-expanded', String(!open));
+        names.hidden = open;
+        caret.textContent = open ? '▸' : '▾';
+      });
+
+      panel.append(row, names);
     }
   }
 
   if (data.release) {
     const footer = doc.createElement('div');
     footer.className = `${PANEL_CLASS}-footer`;
-    footer.style.cssText = 'margin-top: 8px; padding-top: 6px; border-top: 1px solid #d8dde6; color: #54698d;';
+    footer.style.cssText = 'margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--sfdt-color-border); color: var(--sfdt-color-text-weak);';
     footer.textContent = `Org max: v${data.release.apiVersion} — ${data.release.release}${data.release.preview ? ' (preview)' : ''}`;
     panel.appendChild(footer);
   }
@@ -185,120 +279,17 @@ function buildPanel(doc: Document, data: AuditData): HTMLDivElement {
   return panel;
 }
 
-function removeAudit(doc: Document): void {
-  for (const el of doc.querySelectorAll(`.${AUDIT_CLASS}`)) el.remove();
-}
-
 export interface ApiVersionAuditOptions {
   doc?: Document;
-  win?: Window;
   api?: SalesforceApiClient;
-  waitTimeoutMs?: number;
 }
 
 export function createApiVersionAuditFeature(options: ApiVersionAuditOptions = {}): Feature {
   const doc = options.doc ?? document;
   const api = options.api ?? getSalesforceApi();
-  const timeoutMs = options.waitTimeoutMs ?? 10_000;
-  let injecting = false;
-  let unsubscribe: (() => void) | null = null;
-  // Version spread doesn't change within a session — fetch once, reuse across
-  // SPA navigations (each nav rebuilds the tab bar, so we re-inject the pill).
+  // Version spread doesn't change within a session — fetch once, reuse.
   let cached: AuditData | null = null;
-  let escListener: ((e: KeyboardEvent) => void) | null = null;
-  let outsideListener: ((e: MouseEvent) => void) | null = null;
-
-  function closePanel(): void {
-    for (const el of doc.querySelectorAll(`.${PANEL_CLASS}`)) el.remove();
-    if (escListener) {
-      doc.removeEventListener('keydown', escListener);
-      escListener = null;
-    }
-    if (outsideListener) {
-      doc.removeEventListener('click', outsideListener);
-      outsideListener = null;
-    }
-  }
-
-  function togglePanel(host: HTMLElement, data: AuditData): void {
-    if (host.querySelector(`.${PANEL_CLASS}`)) {
-      closePanel();
-      return;
-    }
-    closePanel();
-    host.appendChild(buildPanel(doc, data));
-    escListener = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closePanel();
-    };
-    doc.addEventListener('keydown', escListener);
-    // Close on click outside the pill/panel — matches the dropdown pattern in
-    // rest-explore/soql-runner; without it the absolute panel floats over
-    // subsequent content after an SPA nav (which rebuilds the tab bar).
-    outsideListener = (e: MouseEvent) => {
-      if (!host.contains(e.target as Node)) closePanel();
-    };
-    doc.addEventListener('click', outsideListener);
-  }
-
-  function buildPill(data: AuditData): HTMLLIElement {
-    const { text, title } = describeAuditPill(data);
-    const li = doc.createElement('li');
-    li.setAttribute('role', 'presentation');
-    li.className = `oneConsoleTabItem tabItem slds-context-bar__item ${AUDIT_CLASS}`;
-    li.style.cssText = 'display: flex; align-items: center; padding: 0 8px; position: relative;';
-
-    const pill = doc.createElement('span');
-    const behind = countBehind(data.types) > 0;
-    pill.style.cssText = [
-      'font-size: 10px',
-      'font-weight: 700',
-      'text-transform: uppercase',
-      'letter-spacing: 0.02em',
-      'color: #fff',
-      `background: ${behind ? BEHIND_COLOUR : OK_COLOUR}`,
-      'border-radius: 3px',
-      'padding: 2px 8px',
-      'white-space: nowrap',
-      'cursor: pointer',
-    ].join('; ');
-    pill.textContent = text;
-    pill.title = title;
-    // stopPropagation so this opening click doesn't immediately reach the
-    // outside-click listener togglePanel registers on the document.
-    pill.addEventListener('click', (e) => {
-      e.stopPropagation();
-      togglePanel(li, data);
-    });
-
-    li.appendChild(pill);
-    return li;
-  }
-
-  async function injectIfEnabled(): Promise<void> {
-    const settings = await loadSettings();
-    if (!isFeatureEnabled(settings, 'api-version-audit')) {
-      closePanel();
-      removeAudit(doc);
-      return;
-    }
-    if (injecting) return;
-    if (doc.querySelector(`.${AUDIT_CLASS}`)) return;
-
-    injecting = true;
-    try {
-      const tabBar = await waitForTabBar(doc, timeoutMs);
-      if (!tabBar) return;
-      if (doc.querySelector(`.${AUDIT_CLASS}`)) return; // another pass mounted it while we waited
-
-      cached ??= await fetchAuditData(api);
-      if (!cached) return;
-      tabBar.appendChild(buildPill(cached));
-    } catch (err) {
-      console.warn('[SFDT api-version-audit] failed to render', err);
-    } finally {
-      injecting = false;
-    }
-  }
+  let handle: ViewHandle | null = null;
 
   return {
     manifest: {
@@ -307,37 +298,30 @@ export function createApiVersionAuditFeature(options: ApiVersionAuditOptions = {
       contexts: [CONTEXTS.SETUP_FLOWS, CONTEXTS.FLOW_TRIGGER_EXPLORER, CONTEXTS.SETUP_OTHER],
     },
 
-    async init() {
-      await injectIfEnabled();
-      unsubscribe = onSettingsChange(async () => {
-        closePanel();
-        removeAudit(doc);
-        await injectIfEnabled();
+    // Launched on demand from the ⚡ menu / command palette. Opens the audit as
+    // a view — a Workspace tab, or a centered modal on a Salesforce page. There
+    // is no always-on Setup-strip pill.
+    async onActivate() {
+      cached ??= await fetchAuditData(api);
+      if (!cached) return;
+      handle?.close();
+      handle = presentView({
+        title: 'API Version Audit',
+        body: buildPanel(doc, cached),
+        doc,
+        onClose: () => {
+          handle = null;
+        },
       });
     },
 
-    // Side-button activation: make sure the pill exists, then toggle its panel.
-    async onActivate() {
-      await injectIfEnabled();
-      const host = doc.querySelector<HTMLElement>(`.${AUDIT_CLASS}`);
-      if (host && cached) togglePanel(host, cached);
-    },
-
-    async refresh() {
-      closePanel();
-      removeAudit(doc);
-      await injectIfEnabled();
-    },
-
     async teardown() {
-      unsubscribe?.();
-      unsubscribe = null;
-      closePanel();
-      removeAudit(doc);
+      handle?.close();
+      handle = null;
     },
   };
 }
 
 export function _apiVersionAuditTestApi() {
-  return { AUDIT_CLASS, PANEL_CLASS };
+  return { PANEL_CLASS };
 }

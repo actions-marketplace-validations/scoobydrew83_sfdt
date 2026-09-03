@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('execa', () => ({
   execa: vi.fn(),
@@ -277,6 +277,51 @@ describe('runAiPrompt (provider routing)', () => {
     expect(execa.mock.calls.some(([cmd]) => cmd === 'claude')).toBe(true);
   });
 
+  it('sends a sandbox flag for allowedTools: [] — the most restrictive request, not the least', async () => {
+    // `allowedTools: []` means "no tools at all". The old `.length > 0` gate
+    // silently dropped --allowedTools entirely for the empty array, leaving the
+    // DEFAULT provider running under claude's ambient permission defaults.
+    // buildSnapshotSummary (notifier.js) passes [] while feeding the model
+    // org-derived text — exactly where a prompt injection lands. Both sibling
+    // providers already carried this fix; claude did not.
+    // Regression guard for security finding H2 (2026-08-23 pre-release review).
+    execa
+      .mockResolvedValueOnce({ exitCode: 0 }) // isClaudeAvailable
+      .mockResolvedValueOnce({ exitCode: 0, stdout: 'ok', stderr: '' });
+
+    vi.resetModules();
+    const { runAiPrompt: freshRun } = await import('../../src/lib/ai.js');
+    const config = makeConfig({ ai: { provider: 'claude' } });
+
+    await freshRun('summarise this org data', { config, aiEnabled: true, allowedTools: [] });
+
+    const call = execa.mock.calls.find(([cmd, a]) => cmd === 'claude' && Array.isArray(a) && a.includes('-p'));
+    expect(call, 'the claude prompt invocation should exist').toBeDefined();
+    const args = call[1];
+    const idx = args.indexOf('--allowedTools');
+    expect(idx, 'an empty allowlist must still send --allowedTools').toBeGreaterThan(-1);
+    // A sentinel rather than '' — an empty flag value is ambiguous and a CLI
+    // reading it as "unset" would reinstate the bug.
+    expect(args[idx + 1]).toBe('__none__');
+    expect(args[idx + 1]).not.toBe('');
+  });
+
+  it('passes a non-empty allowlist through verbatim', async () => {
+    execa
+      .mockResolvedValueOnce({ exitCode: 0 })
+      .mockResolvedValueOnce({ exitCode: 0, stdout: 'ok', stderr: '' });
+
+    vi.resetModules();
+    const { runAiPrompt: freshRun } = await import('../../src/lib/ai.js');
+    const config = makeConfig({ ai: { provider: 'claude' } });
+
+    await freshRun('p', { config, aiEnabled: true, allowedTools: ['Read', 'Grep'] });
+
+    const call = execa.mock.calls.find(([cmd, a]) => cmd === 'claude' && Array.isArray(a) && a.includes('-p'));
+    const args = call[1];
+    expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Grep');
+  });
+
   it('returns null and logs when claude is not available', async () => {
     const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     execa.mockResolvedValue({ exitCode: 1 }); // isClaudeAvailable → false
@@ -477,5 +522,72 @@ describe('streamAiResponse', () => {
     const idx = args.indexOf('--allowedTools');
     expect(idx).toBeGreaterThan(-1);
     expect(args[idx + 1]).toBe('Read,Grep,Glob');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// http provider — ai.headersEnv
+// ---------------------------------------------------------------------------
+
+describe('http provider headers', () => {
+  const httpConfig = (ai) =>
+    makeConfig({ ai: { provider: 'http', baseURL: 'https://gw.example/v1', model: 'm', ...ai } });
+
+  const okFetch = () =>
+    vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ choices: [{ message: { content: 'hi' } }] }),
+    });
+
+  afterEach(() => {
+    delete process.env.SFDT_TEST_GW;
+    // These are the only stubGlobal calls in this file; without the unstub the
+    // mocked fetch leaks into later suites (it broke gui-server-routes9's AI
+    // review test, which passed in isolation and failed in the full run).
+    vi.unstubAllGlobals();
+  });
+
+  it('resolves ai.headersEnv into the request headers', async () => {
+    const fetchMock = okFetch();
+    vi.stubGlobal('fetch', fetchMock);
+    process.env.SFDT_TEST_GW = 'gateway-secret';
+
+    vi.resetModules();
+    const { runAiPrompt: freshRun } = await import('../../src/lib/ai.js');
+    const res = await freshRun('p', {
+      config: httpConfig({ headersEnv: { 'X-Gw': 'SFDT_TEST_GW' } }),
+      aiEnabled: true,
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(fetchMock.mock.calls[0][1].headers).toMatchObject({ 'X-Gw': 'gateway-secret' });
+  });
+
+  it('fails the request with a named error when the env var is unset', async () => {
+    const fetchMock = okFetch();
+    vi.stubGlobal('fetch', fetchMock);
+
+    vi.resetModules();
+    const { runAiPrompt: freshRun } = await import('../../src/lib/ai.js');
+    const res = await freshRun('p', {
+      config: httpConfig({ headersEnv: { 'X-Gw': 'SFDT_TEST_GW' } }),
+      aiEnabled: true,
+    });
+
+    // Must not call the endpoint unauthenticated.
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(res.exitCode).toBe(1);
+    expect(res.stderr).toContain('SFDT_TEST_GW');
+  });
+
+  it('still sends literal ai.headers when no headersEnv is set', async () => {
+    const fetchMock = okFetch();
+    vi.stubGlobal('fetch', fetchMock);
+
+    vi.resetModules();
+    const { runAiPrompt: freshRun } = await import('../../src/lib/ai.js');
+    await freshRun('p', { config: httpConfig({ headers: { 'X-Plain': 'literal' } }), aiEnabled: true });
+
+    expect(fetchMock.mock.calls[0][1].headers).toMatchObject({ 'X-Plain': 'literal' });
   });
 });

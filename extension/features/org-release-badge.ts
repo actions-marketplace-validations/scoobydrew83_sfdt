@@ -12,8 +12,8 @@ import { getSalesforceApi, type SalesforceApiClient } from '../lib/salesforce-ap
 // API, so it's deliberately out of scope — version + preview only.
 
 const BADGE_CLASS = 'sfdt-org-release-badge';
-const PREVIEW_COLOUR = '#fe9339'; // amber — matches org-health-live's preview/amber band
-const GA_COLOUR = '#706e6b'; // neutral grey
+const PREVIEW_COLOUR = 'var(--sfdt-color-warning)'; // amber — matches org-health-checks' preview/amber band
+const GA_COLOUR = 'var(--sfdt-color-text-muted)'; // neutral grey
 
 interface OrgRow {
   InstanceName?: string | null;
@@ -76,8 +76,7 @@ function buildBadge(doc: Document, data: BadgeData): HTMLLIElement {
   const li = doc.createElement('li');
   li.setAttribute('role', 'presentation');
   li.className = `oneConsoleTabItem tabItem slds-context-bar__item ${BADGE_CLASS}`;
-  li.style.cssText = 'display: flex; align-items: center; padding: 0 8px;';
-
+  li.classList.add('sfdt-row', 'sfdt-snug', 'sfdt-prose');
   const pill = doc.createElement('span');
   const preview = data.release?.preview === true;
   pill.style.cssText = [
@@ -85,7 +84,7 @@ function buildBadge(doc: Document, data: BadgeData): HTMLLIElement {
     'font-weight: 700',
     'text-transform: uppercase',
     'letter-spacing: 0.02em',
-    'color: #fff',
+    'color: var(--sfdt-color-on-accent)',
     `background: ${preview ? PREVIEW_COLOUR : GA_COLOUR}`,
     'border-radius: 3px',
     'padding: 2px 8px',

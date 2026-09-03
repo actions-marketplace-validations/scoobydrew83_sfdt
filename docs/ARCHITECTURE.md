@@ -16,7 +16,7 @@ One codebase ships several **surfaces** over the same engine:
 |---------|-----------|-------|
 | CLI | `@sfdt/cli` on npm; the engine everything else drives | `sfdt <command>` |
 | GUI dashboard | Local Express server + prebuilt React app | `sfdt ui` (port 7654) |
-| Chrome extension | "SFDT SF Helper" — in-page tools on Salesforce Setup/Flow Builder/record pages | `extension/` (WXT) |
+| Chrome extension | "SFDT for Salesforce" — in-page tools on Salesforce Setup/Flow Builder/record pages | `extension/` (WXT) |
 | VS Code extension | `sfdt.sfdt-devtools` — CLI-backed command center inside the editor | `vscode/` |
 | Salesforce CLI plugin | `@sfdt/plugin` — exposes every command as `sf sfdt <command>` | `packages/plugin/` |
 | MCP server | Read/write tools for AI agents over stdio | `sfdt mcp` (`src/lib/mcp-server.js`) |
@@ -85,7 +85,7 @@ in the project's `node_modules/`, and local `.sfdt/plugins/*.js` files. Each exp
 spawning a script with execa (`stdio: 'inherit'` for full TTY passthrough), `script-runner.js`'s
 `buildScriptEnv()` flattens the loaded config into `SFDT_`-prefixed environment variables
 (`SFDT_PROJECT_ROOT`, `SFDT_DEFAULT_ORG`, `SFDT_API_VERSION`, …). The full variable table is
-maintained in the repo `CLAUDE.md` ("SFDT_ Environment Variables") — when you add one, update
+maintained in `docs/ENV-VARS.md` — when you add one, update
 both `buildScriptEnv()` and that table.
 
 Commands that support `--json` emit the Salesforce sf-native envelope on stdout via
@@ -112,6 +112,23 @@ its cwd inside the *user's* project. `/validate-npm-paths` checks this before re
 (`src/templates/sfdt.config.json` — `init` deep-merges answers onto it), the AJV schema, and the
 consuming code. A key present in the template but missing from the schema fails
 `validateConfig()` at runtime.
+
+**Three local stores, three different jobs.** `logs/history.db` (`run-history.js`) indexes RUNS —
+counts only, pruned to 200 per type. `logs/audit.json` (`audit-logger.js`) is the GUI's action log —
+a JSON array, rewritten whole, capped at 1000. `logs/ledger.jsonl` (`ledger.js`) is the change
+ledger: append-only, hash-chained, and the only one that records the STATE a change replaced. The
+first two are not append-only — one deletes rows, the other rewrites the file — which is exactly why
+the ledger is a third store rather than a column on either. It is also the one carve-out to golden
+principle #5: a ledger write that fails aborts the org write it was about to record.
+
+**`.sfdt/` also holds DATA files, which are not config and must not be treated as such.**
+`packages.json` (installed-package annotations, `src/lib/packages-runner.js`) and
+`telemetry-snapshot.json` live in the same directory but are deliberately absent from
+`CONFIG_FILES`: they are not merged into the config object, not validated by the AJV schema, and
+carry no three-place obligation. Registering one would drag arbitrary user data through
+`additionalProperties: false` and make every new field a schema change. Each data file owns its own
+reader, its own validation, and its own `version` field so a future shape change is detectable
+rather than silently mis-parsed.
 
 ## 5. Script vs native-Node ownership
 
@@ -168,7 +185,7 @@ deploys). Two transports serve one contract:
    extension is written against a single `SfdtRequest`/`SfdtResponse` contract regardless of
    transport.
 
-The contract is versioned (`protocolVersion`, currently 1.2 — see
+The contract is versioned (`protocolVersion`, currently 1.3 — see
 `generated/bridge-contract.json` for the authoritative kind list). Each kind declares
 `mutating` and `nativeHost`. **The native host is read-only by design**: mutating kinds
 (`deploy`, `rollback`) and `ai` are bridge-only (`nativeHost: false`) — a Chrome-launched
@@ -272,13 +289,28 @@ catalog-derived, see `generated/summary.json`). Design rules:
   `confirmExecution: true` (deploys, rollback, release, scratch create/delete, data import, …).
   The mapping of tools to commands and their mutating classification lives in
   `src/lib/command-policy.js` and is *enforced* by `test/command-policy.test.js` — a mutating
-  tool without the gate fails the suite.
+  tool without the gate fails the suite. `sfdt_data_export` is deliberately **not** gated: it
+  runs SOQL and writes files but mutates nothing in the org. Its containment comes from
+  `src/lib/safe-path.js` instead — see below.
+- **Path containment** (`src/lib/safe-path.js`): MCP arguments are chosen by a model, and this
+  CLI's AI surfaces feed that model untrusted org content, so any path-shaped argument is an
+  untrusted input. `resolveInProject()` guards `sfdt_apex_run`'s `file` and the `manifest` of
+  `sfdt_validate`/`sfdt_deploy`; `assertSetName()` guards the data-set name of the four
+  `sfdt_data_*` tools at the argv boundary, and `dataSetDir()` re-checks it at the path sink.
+  The GUI routes import the same helpers, so the two surfaces cannot drift apart on the same
+  parameter again. `confirmExecution` is not a substitute — it authorises the *operation* while
+  the model still supplies the argument.
 - **Parking** (`src/lib/mcp-parking.js`): results larger than ~50 KB are written to a local
   cache (24h TTL) and replaced by a descriptor envelope; `sfdt_get_parked_result` retrieves
   them. This keeps giant audit snapshots from blowing out an agent's context window.
 - **Envelope unwrapping**: the server shells out to the CLI with `--json` and its
   `#parseCliJson` unwraps the sf-native `{ status, result }` envelope — it is the only stdout
   consumer; everything else reads snapshot files.
+- **Multi-project routing**: every tool schema exposes optional `projectRoot`. A server started
+  inside an initialized project preserves legacy cwd-bound behavior; a neutral server requires
+  `projectRoot` per call. `loadConfig(projectRoot)` validates the target before execution, and
+  `AsyncLocalStorage` keeps config, CLI cwd, logs, and parked results isolated across concurrent
+  requests. Never replace this with mutable shared request state.
 - Two tools are transport-internal, not command-backed: `sfdt_logs` and
   `sfdt_get_parked_result` (`MCP_INTERNAL_TOOLS`).
 
@@ -385,9 +417,10 @@ Publishing is **CI-first** (`.github/workflows/ci.yml`); humans merge, CI ships:
 | HTTP bridge | User-global bearer token (`~/.sfdt/bridge-token`, 0600); anchored-regex origin allowlist (Salesforce domains + `chrome-extension://`); payload validation + size caps before parsing |
 | Native host | **Read-only** — mutating kinds and `ai` are `nativeHost: false` in the contract; project access only via the explicit install-host pointer file |
 | GitHub Action | `args-json` input is spawned **with no shell** (a JSON argv array); the legacy `command` string is restricted to shell-neutral characters unless `allow-shell-command: true` is explicitly set |
-| MCP | Every mutating tool requires `confirmExecution: true`; enforced by tests, not convention |
-| Secrets | Config stores env-var **names**, never values (`ai.apiKeyEnv`, `webhookUrlEnv`, SMTP `*Env`); AI payloads pass through `redactSensitiveData` |
-| AI subprocesses | CLI providers run in read-only sandboxes; write-capable agent loop is double-opt-in and dry-run-verified per turn |
+| MCP | Every mutating tool requires `confirmExecution: true`; enforced by tests, not convention. Path-shaped arguments (`file`, `manifest`, data-set `set`) are contained by `src/lib/safe-path.js` — the model supplies them, so the confirm gate is not the control |
+| `.sfdt/config.json` | **Untrusted input.** `sfdt init` gitignores only `*.local.json`, so `config.json` is committed and arrives with whatever repo was cloned. `loadConfig()` strips the keys that execute code or choose a destination for secrets — `plugins[]`, `pluginOptions.autoDiscover`, `mcp.salesforce.command`/`args`, non-loopback `ai.baseURL`, and a channel's `headersEnv` beside a literal remote URL — unless `SFDT_ALLOW_UNSAFE_CONFIG=1`. Note `autoDiscover` is guarded for the same reason as `plugins[]`, not as a lesser sibling: it imports every `sfdt-plugin-*` in the project's `node_modules/` **and** every file in `.sfdt/plugins/`, so guarding only `plugins[]` would leave two equivalent paths open. The opt-in is an env var **by necessity**: an in-config flag would be set by the same attacker. See `src/lib/config-trust.js` |
+| Secrets | Config stores env-var **names**, never values (`ai.apiKeyEnv`, `webhookUrlEnv`, `headersEnv`, SMTP `*Env`); AI payloads pass through `redactSensitiveData`. Note the name alone is a primitive: whoever controls the config picks *which* var is read, so the guard above removes the attacker-chosen **destination** rather than the name |
+| AI subprocesses | CLI providers run in read-only sandboxes; write-capable agent loop is double-opt-in and dry-run-verified per turn. The sandbox is gated on `allowedTools` **existing**, not on it being non-empty — `[]` means "no tools", the most restrictive request, and must not read as "unrestricted" |
 
 ## 19. "Adding a ..." recipes
 
@@ -410,4 +443,4 @@ Publishing is **CI-first** (`.github/workflows/ci.yml`); humans merge, CI ships:
   `host/src/index.js` **only if read-only**; `npm run build:flow-core`; regenerate catalogs.
 - **A config key**: three places in lockstep — `src/templates/sfdt.config.json`,
   `src/lib/config-schema.json`, and the consuming code; if a shell script needs it, extend
-  `buildScriptEnv()` and the `SFDT_` table in `CLAUDE.md`.
+  `buildScriptEnv()` and the `SFDT_` table in `docs/ENV-VARS.md`.

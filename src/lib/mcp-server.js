@@ -6,9 +6,12 @@ import { parkIfNeeded, getParkedResult } from './mcp-parking.js';
 import { CHECK_IDS as AUDIT_CHECK_IDS } from './audit-runner.js';
 import { CHECK_IDS as MONITOR_CHECK_IDS } from './monitor-runner.js';
 import { execa } from 'execa';
+import os from 'os';
 import path from 'path';
 import fs from 'fs-extra';
 import { fileURLToPath } from 'url';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { resolveInProject, assertSetName } from './safe-path.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -64,12 +67,15 @@ export const TOOLS = [
       type: 'object',
       properties: {
         generateStubs: { type: 'boolean', description: 'Generate mock Apex test class boilerplate stubs.' },
-        fixPlan: { type: 'boolean', description: 'Create an AI-powered plan to resolve code coverage gaps.' }
+        fixPlan: { type: 'boolean', description: 'Create an AI-powered plan to resolve code coverage gaps.' },
+        apexGuru: { type: 'boolean', description: 'Run only the ApexGuru org-side analysis check (license/edition-gated; degrades to skipped, never an error).' },
+        org: { type: 'string', description: 'Target org alias for the ApexGuru check (defaults to the configured defaultOrg).' }
       }
     },
     examples: [
       { description: 'Generate an AI fix-plan for coverage gaps', input: { fixPlan: true } },
-      { description: 'Scaffold missing Apex test-class boilerplate stubs', input: { generateStubs: true } }
+      { description: 'Scaffold missing Apex test-class boilerplate stubs', input: { generateStubs: true } },
+      { description: 'Run the ApexGuru org-side analysis against the dev sandbox', input: { apexGuru: true, org: 'dev' } }
     ]
   },
   {
@@ -311,6 +317,274 @@ export const TOOLS = [
     ]
   },
   {
+    name: 'sfdt_field_impact',
+    description: 'Show what WRITES a Salesforce field — flows, workflow field updates and Apex — with each finding marked confirmed (the metadata states the write) or inferred (a lead only). The result carries scope notes saying what was NOT scanned; an empty row list means no writer was found by the bounded sources scanned, never that none exists. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        field: { type: 'string', description: 'Qualified field, e.g. "Account.Region__c".' },
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' },
+        links: { type: 'boolean', description: 'Resolve the org instance URL so rows carry Setup deep links (one extra call).' }
+      },
+      required: ['field']
+    },
+    examples: [
+      { description: 'What writes Account.Region__c in dev', input: { field: 'Account.Region__c', org: 'dev' } },
+      { description: 'Check a standard field before changing an integration', input: { field: 'Opportunity.StageName' } }
+    ]
+  },
+  {
+    name: 'sfdt_field_usage',
+    description: 'Sweep EVERY field on an object for references, to find cleanup candidates. Batches the dependency lookup so N fields cost ceil(N/200) queries. Fields come back in three states: unreferenced (nothing found), referenced, and UNKNOWN (not scanned — a standard field has no CustomField record, so a dependency sweep can say nothing about it). Never conflate unknown with unreferenced. With population=true it also counts non-null values, and only then can a field be flagged safeToRemove: unreferenced AND empty AND not required/unique. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object: { type: 'string', description: 'sObject API name, e.g. "Account".' },
+        offline: { type: 'boolean', description: 'Scan the local repository instead of an org. No org needed. Results are always inferred and no field can be called safe to remove.' },
+        population: { type: 'boolean', description: 'Count non-null values per unreferenced field (one query each). Required before any field can be called safe to remove. Ignored with offline.' },
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' }
+      },
+      required: ['object']
+    },
+    examples: [
+      { description: 'Find cleanup candidates on Account, with data counts', input: { object: 'Account', population: true } },
+      { description: 'Quick reference-only sweep', input: { object: 'Opportunity' } }
+    ]
+  },
+  {
+    name: 'sfdt_events_list',
+    description: 'List every subscribable streaming channel in the org — custom and standard platform events, custom channels, and Change Data Capture entities — with each channel\'s Bayeux path. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' }
+      }
+    },
+    examples: [
+      { description: 'What can I subscribe to in dev?', input: { org: 'dev' } }
+    ]
+  },
+  {
+    name: 'sfdt_events_tail',
+    description: 'Subscribe to a platform event or CDC channel and collect events. ALWAYS bounded — it returns after timeoutSeconds, or earlier once max events arrive or an expectation matches. Set replay to "all" to receive events already in the retention window (roughly 24h), which is how you inspect something that has already happened. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        channel: { type: 'string', description: 'Channel name (e.g. "Order_Placed__e", "AccountChangeEvent") or a full Bayeux path.' },
+        replay: { type: 'string', description: '"new" (default), "all" for the retention window, or a specific replay id.' },
+        timeoutSeconds: { type: 'number', description: 'How long to listen. Default 60.' },
+        max: { type: 'number', description: 'Stop after this many events.' },
+        expect: { type: 'object', description: 'Field to value, e.g. { "Status__c": "OK" }. Stops on the first match; the result reports matched:false if none arrived.', additionalProperties: true },
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' }
+      },
+      required: ['channel']
+    },
+    examples: [
+      { description: 'Replay the last day of an event to see what happened', input: { channel: 'Order_Placed__e', replay: 'all', max: 20 } },
+      { description: 'Wait up to 30s for a specific event', input: { channel: 'Order_Placed__e', expect: { Status__c: 'OK' }, timeoutSeconds: 30 } }
+    ]
+  },
+  {
+    name: 'sfdt_events_publish',
+    description: 'Publish one platform event to the org\'s event bus. This FIRES real subscribers — flows, triggers, and any external system listening. Mutating — requires confirmExecution.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        event: { type: 'string', description: 'Platform event API name, ending in __e.' },
+        fields: { type: 'object', description: 'Field API name to value.', additionalProperties: true },
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' },
+        dryRun: { type: 'boolean', description: 'Return the exact request body without sending it.' },
+        production: { type: 'boolean', description: 'Acknowledge that the target org is production. Required there; detection fails safe.' },
+        confirmExecution: { type: 'boolean', description: 'Must be true to publish to the org.' }
+      },
+      required: ['event', 'fields', 'confirmExecution']
+    },
+    examples: [
+      { description: 'Fire a test event', input: { event: 'Order_Placed__e', fields: { Order_Id__c: 'A-1' }, confirmExecution: true } }
+    ]
+  },
+  {
+    name: 'sfdt_packages_list',
+    description: 'List every package installed in the org, with its version, and fold in any annotations recorded in .sfdt/packages.json. IMPORTANT: Salesforce exposes NO API for the latest available version of a managed package — AppExchange has no public API, and SubscriberPackageVersion is queryable only in a Dev Hub for packages you own. An updateStatus of "update-available" therefore means the installed version is behind a version a HUMAN recorded, never that an API was checked; "unknown" means nothing was recorded to compare against. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' }
+      }
+    },
+    examples: [
+      { description: 'What is installed in prod?', input: { org: 'prod' } }
+    ]
+  },
+  {
+    name: 'sfdt_packages_compare',
+    description: 'Compare installed package versions between two orgs — the one update question that IS fully answerable, since both orgs are already authenticated. Each package gets a verdict: same, source-ahead, target-ahead, only-in-source, only-in-target, or unknown (a version could not be read — NOT the same as matching). Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source: { type: 'string', description: 'Source org alias.' },
+        target: { type: 'string', description: 'Target org alias. Defaults to config defaultOrg.' }
+      },
+      required: ['source']
+    },
+    examples: [
+      { description: 'Is prod behind UAT?', input: { source: 'uat', target: 'prod' } }
+    ]
+  },
+  {
+    name: 'sfdt_packages_note',
+    description: 'Record the vendor URL, the latest version you have confirmed, and the internal owner for one package. Writes .sfdt/packages.json, a COMMITTED repo file, so the annotation is shared and code-reviewed rather than trapped in one machine. Merges additively — fields not supplied are left alone. Mutating — requires confirmExecution.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        namespace: { type: 'string', description: 'Package namespace prefix (or its name, for an unmanaged package).' },
+        url: { type: 'string', description: 'Vendor listing or release-notes URL.' },
+        latest: { type: 'string', description: 'The version confirmed current, e.g. "3.10.0". Must parse as a version.' },
+        owner: { type: 'string', description: 'Who owns this vendor relationship internally.' },
+        notes: { type: 'string', description: 'Free-text note.' },
+        confirmExecution: { type: 'boolean', description: 'Must be true to write the file.' }
+      },
+      required: ['namespace', 'confirmExecution']
+    },
+    examples: [
+      { description: 'Record that a package has a newer release', input: { namespace: 'acme', latest: '3.10.0', url: 'https://example.com/releases', confirmExecution: true } }
+    ]
+  },
+  {
+    name: 'sfdt_permissions_matrix',
+    description: 'Show what each profile and permission set GRANTS on one object — object-level CRUD plus per-field read/edit. CRITICAL WORDING: these are GRANTED permissions, never "effective". Muting permission sets subtract access inside a permission set group and are Metadata-API only, so they cannot be queried and a user\'s real access may be LESS than shown. Do not describe the result as effective, actual, or final access. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object: { type: 'string', description: 'sObject API name, e.g. "Account".' },
+        user: { type: 'string', description: 'Username. Narrows to that user\'s profile, permission sets and permission set groups. Requires an org.' },
+        offline: { type: 'boolean', description: 'Read profiles and permission sets from the repository instead of an org. Cannot be combined with user — assignments are not in source.' },
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' }
+      },
+      required: ['object']
+    },
+    examples: [
+      { description: 'Who can edit fields on Account?', input: { object: 'Account' } },
+      { description: 'What does one user get on Opportunity?', input: { object: 'Opportunity', user: 'ana@example.com' } }
+    ]
+  },
+  {
+    name: 'sfdt_permissions_drift',
+    description: 'Compare what the org grants on an object against what this repository declares in its profiles and permission sets. Verdicts: extra-in-org (granted in the org but absent from source — the one a security review cares about), missing-in-org, changed, and only-in-org / only-in-repo for a parent present on one side. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object: { type: 'string', description: 'sObject API name.' },
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' }
+      },
+      required: ['object']
+    },
+    examples: [
+      { description: 'Has anyone granted access in prod that is not in source?', input: { object: 'Account', org: 'prod' } }
+    ]
+  },
+  {
+    name: 'sfdt_automation_list',
+    description: 'List every automation component in the org and whether it is on — flows (including Process Builder), validation rules, duplicate rules, workflow rules and Apex triggers. Each row carries its writeMode, because the five types are NOT written the same way: flows, validation rules and duplicate rules are a Tooling record write, while workflow rules and Apex triggers require a METADATA DEPLOY (which in production runs tests). Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        type: { type: 'string', description: 'Restrict to one type: flow, validation-rule, duplicate-rule, workflow-rule, apex-trigger.' },
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' }
+      }
+    },
+    examples: [
+      { description: 'What automation is switched off?', input: { org: 'dev' } }
+    ]
+  },
+  {
+    name: 'sfdt_automation_set',
+    description: 'Turn one automation component on or off. This changes how the org behaves for EVERY user immediately. The prior state is recorded in the ledger, so sfdt_ledger_undo can reverse it. For a workflow rule or Apex trigger this performs a metadata deploy, not a record update — in production that runs tests. Mutating — requires confirmExecution.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        type: { type: 'string', description: 'flow, validation-rule, duplicate-rule, workflow-rule, or apex-trigger.' },
+        name: { type: 'string', description: 'Component name, or Object.Name where the type is named per object.' },
+        enable: { type: 'boolean', description: 'true to turn on, false to turn off.' },
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' },
+        dryRun: { type: 'boolean', description: 'Return exactly what would be written without writing it.' },
+        production: { type: 'boolean', description: 'Acknowledge that the target org is production. Required there; detection fails safe.' },
+        confirmExecution: { type: 'boolean', description: 'Must be true to change the org.' }
+      },
+      required: ['type', 'name', 'enable', 'confirmExecution']
+    },
+    examples: [
+      { description: 'Deactivate a validation rule', input: { type: 'validation-rule', name: 'Account.Region_Required', enable: false, confirmExecution: true } }
+    ]
+  },
+  {
+    name: 'sfdt_permissions_grant',
+    description: 'Grant or remove field access for a PERMISSION SET. Profiles are refused: Salesforce does not permit direct updates to profile-owned permission entries, which must go through the Metadata API. The prior grant is recorded in the ledger so sfdt_ledger_undo can restore it. Mutating — requires confirmExecution.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        parent: { type: 'string', description: 'Permission set label or API name.' },
+        fields: { type: 'array', items: { type: 'string' }, description: 'Qualified field names, e.g. ["Account.Region__c"].' },
+        level: { type: 'string', description: '"read", "edit", or "none" to remove access.' },
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' },
+        dryRun: { type: 'boolean', description: 'Return the planned changes without applying them.' },
+        production: { type: 'boolean', description: 'Acknowledge that the target org is production.' },
+        confirmExecution: { type: 'boolean', description: 'Must be true to change the org.' }
+      },
+      required: ['parent', 'fields', 'level', 'confirmExecution']
+    },
+    examples: [
+      { description: 'Give Sales Ops read on a field', input: { parent: 'Sales Ops', fields: ['Account.Region__c'], level: 'read', confirmExecution: true } }
+    ]
+  },
+  {
+    name: 'sfdt_permissions_fix',
+    description: 'Apply the field grants this REPOSITORY declares but the org is missing, for one object — the bulk fix, driven by code-reviewed source rather than a UI. Only missing-in-org grants are applied; grants the org has that source does not are deliberately left alone, because removing access nobody asked to remove is a different and riskier decision. Mutating — requires confirmExecution.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object: { type: 'string', description: 'sObject API name.' },
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' },
+        dryRun: { type: 'boolean', description: 'Return the planned changes without applying them.' },
+        production: { type: 'boolean', description: 'Acknowledge that the target org is production.' },
+        confirmExecution: { type: 'boolean', description: 'Must be true to change the org.' }
+      },
+      required: ['object', 'confirmExecution']
+    },
+    examples: [
+      { description: 'Bring prod in line with source for Account', input: { object: 'Account', org: 'prod', confirmExecution: true } }
+    ]
+  },
+  {
+    name: 'sfdt_ledger_list',
+    description: 'List org changes sfdt has recorded, newest first, with the state each replaced. Status is derived: applied, failed, undone, or PENDING — pending means the change was recorded but its outcome never was, so the command may have been interrupted mid-write and the org should be checked. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'How many to return (default 50).' }
+      }
+    },
+    examples: [
+      { description: 'What has sfdt changed recently?', input: { limit: 20 } }
+    ]
+  },
+  {
+    name: 'sfdt_ledger_undo',
+    description: 'Reverse a recorded org change, restoring the state it replaced. Appends a compensating entry rather than editing history. Refuses a second undo of the same change, and refuses one that was recorded as failed. An undo is itself an org write, so the production guard applies: pass production: true when the change was made in a production org. Mutating — requires confirmExecution.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'The change id from sfdt_ledger_list.' },
+        production: { type: 'boolean', description: 'Acknowledge that the org the change was made in is production. Required there; detection fails safe.' },
+        confirmExecution: { type: 'boolean', description: 'Must be true to change the org.' }
+      },
+      required: ['id', 'confirmExecution']
+    },
+    examples: [
+      { description: 'Put back a permission change', input: { id: '…', confirmExecution: true } }
+    ]
+  },
+  {
     name: 'sfdt_flow_scan',
     description: 'Analyze a Salesforce org\'s Flows for quality issues and anti-patterns (via @sfdt/flow-core) — lists FlowDefinitions and fetches each active version from the org, then runs the health checks. Returns the flow-scan report. Read-only.',
     inputSchema: {
@@ -387,6 +661,60 @@ export const TOOLS = [
     ]
   },
   {
+    name: 'sfdt_record_get',
+    description: 'Read one Salesforce record and report which fields are editable, and why the rest are not. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: '15 or 18 character record Id.' },
+        sobject: { type: 'string', description: 'Object API name. Optional — resolved from the Id key prefix when omitted.' },
+        org: { type: 'string', description: 'Org alias. Defaults to config defaultOrg.' }
+      },
+      required: ['id']
+    },
+    examples: [
+      { description: 'Read an Account and see what is writable', input: { id: '001800000000001AAA' } }
+    ]
+  },
+  {
+    name: 'sfdt_record_edit',
+    description: 'Update fields on one record. Fields the org reports as non-editable are refused locally, with the reason, before anything is sent. Mutating — requires confirmExecution.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: '15 or 18 character record Id.' },
+        fields: { type: 'object', description: 'Field API name to value, e.g. { "Name": "Acme" }.', additionalProperties: true },
+        sobject: { type: 'string', description: 'Object API name. Optional.' },
+        org: { type: 'string', description: 'Org alias. Defaults to config defaultOrg.' },
+        dryRun: { type: 'boolean', description: 'Return the exact request body without sending it.' },
+        confirmExecution: { type: 'boolean', description: 'Must be true to write to the org.' }
+      },
+      required: ['id', 'fields', 'confirmExecution']
+    },
+    examples: [
+      { description: 'Rename an Account', input: { id: '001800000000001AAA', fields: { Name: 'Acme Corp' }, confirmExecution: true } }
+    ]
+  },
+  {
+    name: 'sfdt_record_clone',
+    description: 'Create a copy of a record from its createable fields, with optional overrides. Mutating — requires confirmExecution.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Record Id to copy.' },
+        fields: { type: 'object', description: 'Overrides applied to the copy.', additionalProperties: true },
+        sobject: { type: 'string', description: 'Object API name. Optional.' },
+        org: { type: 'string', description: 'Org alias. Defaults to config defaultOrg.' },
+        dryRun: { type: 'boolean', description: 'Return the exact request body without sending it.' },
+        confirmExecution: { type: 'boolean', description: 'Must be true to create a record.' }
+      },
+      required: ['id', 'confirmExecution']
+    },
+    examples: [
+      { description: 'Clone an Opportunity under a new name', input: { id: '006800000000001AAA', fields: { Name: 'Renewal FY27' }, confirmExecution: true } }
+    ]
+  },
+  {
     name: 'sfdt_data_export',
     description: 'Export a configured data set from the org to local files. Reads from the org and writes local data files (read-only with respect to the org).',
     inputSchema: {
@@ -418,6 +746,25 @@ export const TOOLS = [
     ]
   },
   {
+    name: 'sfdt_data_load',
+    description: 'Load a bulk data set (bulk.json) into the org over Bulk API v2 — insert or upsert by external id. Mutating (writes records) — requires confirmExecution.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        set: { type: 'string', description: 'Data set name — must be a bulk data set (bulk.json), not a tree one.' },
+        org: { type: 'string', description: 'Org alias. Defaults to config defaultOrg.' },
+        wait: { type: 'integer', minimum: 0, description: 'Minutes to wait for each job. Defaults to config data.bulk.waitMinutes (10).' },
+        async: { type: 'boolean', description: 'Queue each job and return immediately instead of waiting.' },
+        production: { type: 'boolean', description: 'Acknowledge that the target org is production. Required there; detection fails safe.' },
+        confirmExecution: { type: 'boolean', description: 'Must be true to write records to the org.' }
+      },
+      required: ['set', 'confirmExecution']
+    },
+    examples: [
+      { description: 'Load the seed data set into the dev org', input: { set: 'seed', org: 'dev', confirmExecution: true } }
+    ]
+  },
+  {
     name: 'sfdt_data_delete',
     description: 'Bulk-delete a configured data set in the org. Destructive — requires confirmExecution.',
     inputSchema: {
@@ -425,12 +772,69 @@ export const TOOLS = [
       properties: {
         set: { type: 'string', description: 'Data set name (from config).' },
         org: { type: 'string', description: 'Org alias. Defaults to config defaultOrg.' },
+        production: { type: 'boolean', description: 'Acknowledge that the target org is production. Required there; detection fails safe.' },
         confirmExecution: { type: 'boolean', description: 'Must be true to delete records in the org.' }
       },
       required: ['set', 'confirmExecution']
     },
     examples: [
       { description: 'Bulk-delete the accounts data set in the dev1 scratch org', input: { set: 'accounts', org: 'dev1', confirmExecution: true } }
+    ]
+  },
+  {
+    name: 'sfdt_apex_logs',
+    description: 'List recent Apex debug logs, or retrieve one log body by Id. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' },
+        logId: { type: 'string', description: 'Retrieve this debug log\'s body instead of listing.' },
+        limit: { type: 'number', description: 'Maximum logs to list (default 20).' }
+      }
+    },
+    examples: [
+      { description: 'List the 10 most recent debug logs in the dev org', input: { org: 'dev', limit: 10 } },
+      { description: 'Fetch one debug log body by Id', input: { logId: '07L5g00000AbCdEEAV' } }
+    ]
+  },
+  {
+    name: 'sfdt_apex_trace',
+    description: 'Manage Apex debug trace flags. action="list" is read-only; action="start"/"stop" write TraceFlag records in the org and require confirmExecution.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['start', 'stop', 'list'], description: 'start/stop trace flags (mutating) or list them (read-only).' },
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' },
+        user: { type: 'string', description: 'Username to trace / stop tracing (defaults to the authenticated user).' },
+        duration: { type: 'number', description: 'start only: trace window in minutes (max 1440).' },
+        debugLevel: { type: 'string', description: 'start only: DebugLevel DeveloperName (default SFDT_Trace, created if missing).' },
+        all: { type: 'boolean', description: 'stop only: delete every USER_DEBUG trace flag in the org.' },
+        confirmExecution: { type: 'boolean', description: 'Required when action="start" or "stop" (they write to the org).' }
+      },
+      required: ['action']
+    },
+    examples: [
+      { description: 'List trace flags (read-only)', input: { action: 'list', org: 'dev' } },
+      { description: 'Start a 30-minute trace for a user', input: { action: 'start', org: 'dev', user: 'admin@example.com', duration: 30, confirmExecution: true } },
+      { description: 'Stop the authenticated user\'s trace flags', input: { action: 'stop', org: 'dev', confirmExecution: true } }
+    ]
+  },
+  {
+    name: 'sfdt_apex_run',
+    description: 'Execute Anonymous Apex in the org from a file or inline code. Mutating (the code runs with the authenticated user\'s permissions) — requires confirmExecution.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' },
+        file: { type: 'string', description: 'Path to an Apex code file (relative to the project root).' },
+        apexCode: { type: 'string', description: 'Inline Apex code (used when no file is given).' },
+        confirmExecution: { type: 'boolean', description: 'Must be true to execute code in the org.' }
+      },
+      required: ['confirmExecution']
+    },
+    examples: [
+      { description: 'Run an Apex script file against the dev org', input: { org: 'dev', file: 'scripts/apex/reset-flags.apex', confirmExecution: true } },
+      { description: 'Run a one-liner inline', input: { apexCode: 'System.debug(UserInfo.getUserName());', confirmExecution: true } }
     ]
   },
   {
@@ -477,6 +881,89 @@ export const TOOLS = [
     ]
   },
   {
+    name: 'sfdt_soql_search',
+    description: 'Find sObjects in the org by name substring (schema search across the org inventory). Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        term: { type: 'string', description: 'Case-insensitive substring matched against sObject API names (omit for all).' },
+        category: { type: 'string', enum: ['all', 'custom', 'standard'], description: 'Which sObjects to scan (default all).' },
+        limit: { type: 'number', description: 'Maximum matches to return (default 100).' },
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' }
+      }
+    },
+    examples: [
+      { description: 'Find custom objects with "invoice" in the name', input: { term: 'invoice', category: 'custom' } },
+      { description: 'List the first 20 standard objects in the dev org', input: { category: 'standard', limit: 20, org: 'dev' } }
+    ]
+  },
+  {
+    name: 'sfdt_soql_describe',
+    description: 'Describe an sObject — fields (type, picklists, references), key prefix, and child relationships. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sobject: { type: 'string', description: 'sObject API name (e.g. Account, Invoice__c).' },
+        filter: { type: 'string', description: 'Only return fields whose API name or label contains this substring.' },
+        tooling: { type: 'boolean', description: 'Describe a Tooling API object.' },
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' }
+      },
+      required: ['sobject']
+    },
+    examples: [
+      { description: 'Describe Account, only fields matching "phone"', input: { sobject: 'Account', filter: 'phone' } },
+      { description: 'Describe the ApexClass Tooling object in dev', input: { sobject: 'ApexClass', tooling: true, org: 'dev' } }
+    ]
+  },
+  {
+    name: 'sfdt_soql_validate',
+    description: 'Validate a SOQL query without executing it — local static checks plus an org LIMIT 0 round-trip (degrades to local-only when the org is unreachable). Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'The SOQL query to validate.' },
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' }
+      },
+      required: ['query']
+    },
+    examples: [
+      { description: 'Validate a query against the default org', input: { query: 'SELECT Id, Name FROM Account WHERE CreatedDate = LAST_N_DAYS:7' } }
+    ]
+  },
+  {
+    name: 'sfdt_soql_plan',
+    description: 'Fetch the org query plans for a SOQL query (REST explain endpoint) — leading operation, relative cost, cardinality, and notes. The query is never executed. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'The SOQL query to explain.' },
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' }
+      },
+      required: ['query']
+    },
+    examples: [
+      { description: 'Explain a query to check it is selective', input: { query: 'SELECT Id FROM Case WHERE Status = \'Open\'' } }
+    ]
+  },
+  {
+    name: 'sfdt_soql_query',
+    description: 'Execute a SOQL SELECT with a row bound enforced (config soql.defaultLimit/maxLimit — never unbounded). Returns records plus truncation metadata. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'The SOQL SELECT to run.' },
+        limit: { type: 'number', description: 'Row bound (default config soql.defaultLimit, clamped to soql.maxLimit).' },
+        tooling: { type: 'boolean', description: 'Query the Tooling API.' },
+        org: { type: 'string', description: 'Salesforce org alias. Defaults to config defaultOrg.' }
+      },
+      required: ['query']
+    },
+    examples: [
+      { description: 'Fetch 10 recent accounts', input: { query: 'SELECT Id, Name FROM Account ORDER BY CreatedDate DESC', limit: 10 } },
+      { description: 'Count Apex classes via the Tooling API', input: { query: 'SELECT COUNT() FROM ApexClass', tooling: true, org: 'dev' } }
+    ]
+  },
+  {
     name: 'sfdt_get_parked_result',
     description: 'Retrieve the full payload of a previously parked tool result.',
     inputSchema: {
@@ -488,6 +975,21 @@ export const TOOLS = [
     }
   }
 ];
+
+const PROJECT_ROOT_SCHEMA = {
+  type: 'string',
+  description: 'Absolute or relative path to an initialized Salesforce DX project containing sfdx-project.json and .sfdt/. Required when the MCP server was launched outside a configured project.',
+};
+
+// projectRoot is request routing metadata shared by every tool. It remains
+// optional for backward compatibility with servers launched from an initialized
+// project; neutral servers require it at call time.
+for (const tool of TOOLS) {
+  tool.inputSchema.properties = {
+    projectRoot: PROJECT_ROOT_SCHEMA,
+    ...(tool.inputSchema.properties ?? {}),
+  };
+}
 
 // SEP-2549 cache metadata for tools/list: the catalog is a static module
 // constant that cannot change within a process, so clients may cache it
@@ -523,16 +1025,50 @@ function extractTraceContext(meta) {
   return { traceparent };
 }
 
+/**
+ * A qualified `Object.Field` name, and nothing else.
+ *
+ * `sfdt_permissions_grant` is the ONLY tool that spreads a caller-supplied array
+ * into child argv, and its CLI target is a Commander **variadic** positional that
+ * also declares `--production`. Commander parses options anywhere in argv —
+ * including in the middle of a variadic — so any element beginning with `-` is
+ * consumed as a flag and silently removed from the field list. `--production` is
+ * the sole gate on `guardProduction()`, so an injected element turned the
+ * production refusal into a no-op and could redirect the write with `--org`.
+ *
+ * That input is attacker-reachable: this server is driven by an LLM whose context
+ * routinely carries org-controlled text (Apex comments, flow descriptions, record
+ * values). So the array is validated element-by-element here, AND passed after a
+ * `--` terminator below — either alone would close it; both together mean a future
+ * change to one cannot silently reopen it.
+ */
+const QUALIFIED_FIELD_RE = /^[A-Za-z][A-Za-z0-9_]*\.[A-Za-z][A-Za-z0-9_]*$/;
+
+function validateFieldNames(fields) {
+  if (!Array.isArray(fields) || fields.length === 0) {
+    throw new Error('`fields` must be a non-empty array of qualified names, e.g. ["Account.Region__c"].');
+  }
+  for (const f of fields) {
+    if (typeof f !== 'string' || !QUALIFIED_FIELD_RE.test(f)) {
+      throw new Error(`"${f}" is not a qualified <Object>.<Field> name. Field names cannot be flags or contain shell-significant characters.`);
+    }
+  }
+  return fields;
+}
+
 export class SfdtMcpServer {
   #server;
   #config;
+  #callConfig = new AsyncLocalStorage();
 
   async start() {
     try {
       this.#config = await loadConfig();
     } catch (err) {
-      console.error(`MCP Server start failed: Config not found. ${err.message}`);
-      process.exit(1);
+      // Neutral startup lets clients route each request with projectRoot while
+      // preserving legacy cwd-bound behavior when a default config is found.
+      this.#config = null;
+      console.error(`sfdt MCP starting without a default project: ${err.message}`);
     }
 
     this.#server = new Server(
@@ -568,9 +1104,15 @@ export class SfdtMcpServer {
       console.error(`MCP Call: ${name} argKeys=[${argKeys.join(',')}] argBytes=${argBytes}${traceSuffix}`);
 
       try {
-        const result = await this.#executeTool(name, args ?? {});
-        // Automatically check if results exceed context budgets and park them
-        const processed = await parkIfNeeded(result, this.#config);
+        const callArgs = args ?? {};
+        const config = await this.#resolveCallConfig(callArgs.projectRoot);
+        const toolArgs = { ...callArgs };
+        delete toolArgs.projectRoot;
+        const processed = await this.#callConfig.run(config, async () => {
+          const result = await this.#executeTool(name, toolArgs);
+          // Automatically check if results exceed context budgets and park them.
+          return parkIfNeeded(result, config);
+        });
 
         return {
           ...(trace && { _meta: trace }),
@@ -597,9 +1139,21 @@ export class SfdtMcpServer {
     });
   }
 
+  async #resolveCallConfig(projectRoot) {
+    if (projectRoot !== undefined) {
+      if (typeof projectRoot !== 'string' || projectRoot.trim() === '') {
+        throw new Error('projectRoot must be a non-empty path to an initialized Salesforce DX project.');
+      }
+      return loadConfig(projectRoot);
+    }
+    if (this.#config) return this.#config;
+    throw new Error('No default Salesforce project is configured. Pass projectRoot for this tool call.');
+  }
+
   async #executeTool(name, args) {
-    const projectRoot = this.#config._projectRoot;
-    const logDir = this.#config.logDir ?? path.join(projectRoot, 'logs');
+    const config = this.#callConfig.getStore() ?? this.#config;
+    const projectRoot = config._projectRoot;
+    const logDir = config.logDir ?? path.join(projectRoot, 'logs');
 
     // Handle standard tool calls
     switch (name) {
@@ -633,6 +1187,159 @@ export class SfdtMcpServer {
         return this.#parseCliJson(stdout);
       }
 
+      case 'sfdt_field_impact': {
+        const cmdArgs = ['field', 'impact', args.field, '--json'];
+        if (args.org) cmdArgs.push('--org', args.org);
+        if (args.links) cmdArgs.push('--links');
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+      case 'sfdt_field_usage': {
+        const cmdArgs = ['field', 'usage', args.object, '--json'];
+        if (args.offline) cmdArgs.push('--offline');
+        if (args.population) cmdArgs.push('--population');
+        if (args.org) cmdArgs.push('--org', args.org);
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+      case 'sfdt_events_list': {
+        const cmdArgs = ['events', 'list', '--json'];
+        if (args.org) cmdArgs.push('--org', args.org);
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+      case 'sfdt_events_tail': {
+        const cmdArgs = ['events', 'tail', args.channel, '--json'];
+        if (args.replay) cmdArgs.push('--replay', String(args.replay));
+        if (args.timeoutSeconds) cmdArgs.push('--timeout', String(args.timeoutSeconds));
+        if (args.max) cmdArgs.push('--max', String(args.max));
+        for (const [k, v] of Object.entries(args.expect ?? {})) {
+          cmdArgs.push('--expect', `${k}=${v}`);
+        }
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+      case 'sfdt_events_publish': {
+        // The SDK does NOT validate a tool's inputSchema — `arguments` is typed
+        // `z.record(z.string(), z.unknown()).optional()` — so declaring
+        // confirmExecution in `required` is documentation, not a control. The
+        // handler check is the only thing that enforces it.
+        if (!args.confirmExecution) {
+          throw new Error('Publishing an event fires every real subscriber — flows, triggers, and any external system on the channel. Pass confirmExecution: true to proceed.');
+        }
+        const cmdArgs = ['events', 'publish', args.event, '--json', '--yes'];
+        if (args.production) cmdArgs.push('--production');
+        for (const [k, v] of Object.entries(args.fields ?? {})) {
+          cmdArgs.push('--field', `${k}=${v}`);
+        }
+        if (args.dryRun) cmdArgs.push('--dry-run');
+        if (args.org) cmdArgs.push('--org', args.org);
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+      case 'sfdt_packages_list': {
+        const cmdArgs = ['packages', 'list', '--json'];
+        if (args.org) cmdArgs.push('--org', args.org);
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+      case 'sfdt_packages_compare': {
+        const cmdArgs = ['packages', 'compare', '--source', args.source, '--json'];
+        if (args.target) cmdArgs.push('--target', args.target);
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+      case 'sfdt_packages_note': {
+        // Writes .sfdt/packages.json, a COMMITTED repo file. See the note on
+        // sfdt_events_publish: the schema's `required` is not enforced by the SDK.
+        if (!args.confirmExecution) {
+          throw new Error('Annotating a package writes .sfdt/packages.json, a committed repo file. Pass confirmExecution: true to proceed.');
+        }
+        const cmdArgs = ['packages', 'note', args.namespace, '--json'];
+        if (args.url !== undefined) cmdArgs.push('--url', args.url);
+        if (args.latest !== undefined) cmdArgs.push('--latest', args.latest);
+        if (args.owner !== undefined) cmdArgs.push('--owner', args.owner);
+        if (args.notes !== undefined) cmdArgs.push('--notes', args.notes);
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+      case 'sfdt_permissions_matrix': {
+        const cmdArgs = ['permissions', 'matrix', args.object, '--json'];
+        if (args.user) cmdArgs.push('--user', args.user);
+        if (args.offline) cmdArgs.push('--offline');
+        if (args.org) cmdArgs.push('--org', args.org);
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+      case 'sfdt_permissions_drift': {
+        const cmdArgs = ['permissions', 'drift', args.object, '--json'];
+        if (args.org) cmdArgs.push('--org', args.org);
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+      case 'sfdt_automation_list': {
+        const cmdArgs = ['automation', 'list', '--json'];
+        if (args.type) cmdArgs.push('--type', args.type);
+        if (args.org) cmdArgs.push('--org', args.org);
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+      case 'sfdt_automation_set': {
+        if (!args.confirmExecution) {
+          throw new Error('Toggling automation changes how the org behaves for every user. Pass confirmExecution: true to proceed.');
+        }
+        const cmdArgs = ['automation', args.enable ? 'enable' : 'disable', args.type, args.name, '--json', '--yes'];
+        if (args.dryRun) cmdArgs.push('--dry-run');
+        if (args.production) cmdArgs.push('--production');
+        if (args.org) cmdArgs.push('--org', args.org);
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+      case 'sfdt_permissions_grant': {
+        if (!args.confirmExecution) {
+          throw new Error('Changing field permissions alters who can see org data. Pass confirmExecution: true to proceed.');
+        }
+        const verb = args.level === 'none' ? 'revoke' : 'grant';
+        const fields = validateFieldNames(args.fields);
+        const cmdArgs = ['permissions', verb, '--parent', args.parent, '--json', '--yes'];
+        if (verb === 'grant') cmdArgs.push('--level', args.level);
+        if (args.dryRun) cmdArgs.push('--dry-run');
+        if (args.production) cmdArgs.push('--production');
+        if (args.org) cmdArgs.push('--org', args.org);
+        // `--` LAST: everything after it is a positional, whatever it looks like.
+        cmdArgs.push('--', ...fields);
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+      case 'sfdt_permissions_fix': {
+        if (!args.confirmExecution) {
+          throw new Error('Applying source permissions alters who can see org data. Pass confirmExecution: true to proceed.');
+        }
+        const cmdArgs = ['permissions', 'fix', args.object, '--json', '--yes'];
+        if (args.dryRun) cmdArgs.push('--dry-run');
+        if (args.production) cmdArgs.push('--production');
+        if (args.org) cmdArgs.push('--org', args.org);
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+      case 'sfdt_ledger_list': {
+        const cmdArgs = ['ledger', 'list', '--json'];
+        if (args.limit) cmdArgs.push('--limit', String(args.limit));
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+      case 'sfdt_ledger_undo': {
+        if (!args.confirmExecution) {
+          throw new Error('Undoing a change writes to the org. Pass confirmExecution: true to proceed.');
+        }
+        // `--yes` because confirmExecution above IS the confirmation at this
+        // layer, exactly as sfdt_automation_set does it — without it the CLI
+        // refuses, since --json is a non-interactive context.
+        const cmdArgs = ['ledger', 'undo', args.id, '--json', '--yes'];
+        if (args.production) cmdArgs.push('--production');
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
       case 'sfdt_dependencies': {
         const cmdArgs = ['dependencies', args.name, '--json'];
         if (args.org) cmdArgs.push('--org', args.org);
@@ -690,7 +1397,49 @@ export class SfdtMcpServer {
         return this.#parseCliJson(stdout);
       }
 
+      case 'sfdt_record_get': {
+        const cliArgs = ['record', 'get', args.id, '--json'];
+        if (args.sobject) cliArgs.push('--sobject', args.sobject);
+        if (args.org) cliArgs.push('--org', args.org);
+        const { stdout } = await this.#runCliCommand(cliArgs);
+        return this.#parseCliJson(stdout);
+      }
+
+      case 'sfdt_record_edit': {
+        if (!args.confirmExecution) {
+          throw new Error('Editing a record writes to the org. Pass confirmExecution: true to proceed.');
+        }
+        const cliArgs = ['record', 'edit', args.id, '--json'];
+        for (const [field, value] of Object.entries(args.fields ?? {})) {
+          cliArgs.push('--set', `${field}=${value}`);
+        }
+        if (args.sobject) cliArgs.push('--sobject', args.sobject);
+        if (args.org) cliArgs.push('--org', args.org);
+        if (args.dryRun) cliArgs.push('--dry-run');
+        const { stdout } = await this.#runCliCommand(cliArgs);
+        return this.#parseCliJson(stdout);
+      }
+
+      case 'sfdt_record_clone': {
+        if (!args.confirmExecution) {
+          throw new Error('Cloning a record creates one in the org. Pass confirmExecution: true to proceed.');
+        }
+        const cliArgs = ['record', 'clone', args.id, '--json'];
+        for (const [field, value] of Object.entries(args.fields ?? {})) {
+          cliArgs.push('--set', `${field}=${value}`);
+        }
+        if (args.sobject) cliArgs.push('--sobject', args.sobject);
+        if (args.org) cliArgs.push('--org', args.org);
+        if (args.dryRun) cliArgs.push('--dry-run');
+        const { stdout } = await this.#runCliCommand(cliArgs);
+        return this.#parseCliJson(stdout);
+      }
+
       case 'sfdt_data_export': {
+        // The set name becomes a positional argv element before the child's
+        // dataSetDir() ever sees it, so a flag-shaped value would be parsed by
+        // Commander rather than rejected. Validate at the argv boundary too.
+        assertSetName(args.set);
         const cliArgs = ['data', 'export', args.set, '--json'];
         if (args.org) cliArgs.push('--org', args.org);
         const { stdout } = await this.#runCliCommand(cliArgs);
@@ -701,8 +1450,31 @@ export class SfdtMcpServer {
         if (!args.confirmExecution) {
           throw new Error('Importing a data set writes records to the org. Pass confirmExecution: true to proceed.');
         }
+        // The set name becomes a positional argv element before the child's
+        // dataSetDir() ever sees it, so a flag-shaped value would be parsed by
+        // Commander rather than rejected. Validate at the argv boundary too.
+        assertSetName(args.set);
         const cliArgs = ['data', 'import', args.set, '--json'];
         if (args.org) cliArgs.push('--org', args.org);
+        const { stdout } = await this.#runCliCommand(cliArgs);
+        return this.#parseCliJson(stdout);
+      }
+
+      case 'sfdt_data_load': {
+        if (!args.confirmExecution) {
+          throw new Error('Loading a data set writes records to the org. Pass confirmExecution: true to proceed.');
+        }
+        // `--yes` because confirmExecution above IS the confirmation at this
+        // layer; --json is non-interactive, so the CLI would otherwise refuse.
+        // The set name becomes a positional argv element before the child's
+        // dataSetDir() ever sees it, so a flag-shaped value would be parsed by
+        // Commander rather than rejected. Validate at the argv boundary too.
+        assertSetName(args.set);
+        const cliArgs = ['data', 'load', args.set, '--json', '--yes'];
+        if (args.production) cliArgs.push('--production');
+        if (args.org) cliArgs.push('--org', args.org);
+        if (args.wait != null) cliArgs.push('--wait', String(args.wait));
+        if (args.async) cliArgs.push('--async');
         const { stdout } = await this.#runCliCommand(cliArgs);
         return this.#parseCliJson(stdout);
       }
@@ -711,10 +1483,64 @@ export class SfdtMcpServer {
         if (!args.confirmExecution) {
           throw new Error('Deleting a data set is destructive. Pass confirmExecution: true to proceed.');
         }
+        // The set name becomes a positional argv element before the child's
+        // dataSetDir() ever sees it, so a flag-shaped value would be parsed by
+        // Commander rather than rejected. Validate at the argv boundary too.
+        assertSetName(args.set);
         const cliArgs = ['data', 'delete', args.set, '--yes', '--json'];
+        if (args.production) cliArgs.push('--production');
         if (args.org) cliArgs.push('--org', args.org);
         const { stdout } = await this.#runCliCommand(cliArgs);
         return this.#parseCliJson(stdout);
+      }
+
+      case 'sfdt_apex_logs': {
+        const cliArgs = args.logId
+          ? ['apex', 'logs', 'get', args.logId, '--json']
+          : ['apex', 'logs', 'list', '--json'];
+        if (!args.logId && args.limit != null) cliArgs.push('--limit', String(args.limit));
+        if (args.org) cliArgs.push('--org', args.org);
+        const { stdout } = await this.#runCliCommand(cliArgs);
+        return this.#parseCliJson(stdout);
+      }
+
+      case 'sfdt_apex_trace': {
+        const action = ['start', 'stop', 'list'].includes(args.action) ? args.action : 'list';
+        if (action !== 'list' && !args.confirmExecution) {
+          throw new Error('Starting or stopping a trace flag writes to the org. Pass confirmExecution: true to proceed.');
+        }
+        const cliArgs = ['apex', 'trace', action, '--json'];
+        if (args.org) cliArgs.push('--org', args.org);
+        if (action !== 'list' && args.user) cliArgs.push('--user', args.user);
+        if (action === 'start' && args.duration != null) cliArgs.push('--duration', String(args.duration));
+        if (action === 'start' && args.debugLevel) cliArgs.push('--level', args.debugLevel);
+        if (action === 'stop' && args.all) cliArgs.push('--all');
+        const { stdout } = await this.#runCliCommand(cliArgs);
+        return this.#parseCliJson(stdout);
+      }
+
+      case 'sfdt_apex_run': {
+        if (!args.confirmExecution) {
+          throw new Error('Anonymous Apex executes code in the org. Pass confirmExecution: true to proceed.');
+        }
+        if (!args.file && !args.apexCode) {
+          throw new Error('Provide "file" (a path in the project) or "apexCode" (inline Apex).');
+        }
+        let apexFile = args.file ? resolveInProject(projectRoot, args.file, 'file') : null;
+        let tmpDir = null;
+        if (!apexFile) {
+          tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sfdt-mcp-apex-'));
+          apexFile = path.join(tmpDir, 'anonymous.apex');
+          await fs.writeFile(apexFile, args.apexCode);
+        }
+        try {
+          const cliArgs = ['apex', 'run', '--file', apexFile, '--json'];
+          if (args.org) cliArgs.push('--org', args.org);
+          const { stdout } = await this.#runCliCommand(cliArgs);
+          return this.#parseCliJson(stdout);
+        } finally {
+          if (tmpDir) await fs.remove(tmpDir).catch(() => {});
+        }
       }
 
       case 'sfdt_test': {
@@ -730,6 +1556,49 @@ export class SfdtMcpServer {
         const cmdArgs = ['history', '--json'];
         if (args.type) cmdArgs.push('--type', args.type);
         if (args.limit != null) cmdArgs.push('--limit', String(args.limit));
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+
+      case 'sfdt_soql_search': {
+        const cmdArgs = ['soql', 'search'];
+        if (args.term) cmdArgs.push(args.term);
+        cmdArgs.push('--json');
+        if (args.category) cmdArgs.push('--category', args.category);
+        if (args.limit != null) cmdArgs.push('--limit', String(args.limit));
+        if (args.org) cmdArgs.push('--org', args.org);
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+
+      case 'sfdt_soql_describe': {
+        const cmdArgs = ['soql', 'describe', args.sobject, '--json'];
+        if (args.filter) cmdArgs.push('--filter', args.filter);
+        if (args.tooling) cmdArgs.push('--tooling');
+        if (args.org) cmdArgs.push('--org', args.org);
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+
+      case 'sfdt_soql_validate': {
+        const cmdArgs = ['soql', 'validate', args.query, '--json'];
+        if (args.org) cmdArgs.push('--org', args.org);
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+
+      case 'sfdt_soql_plan': {
+        const cmdArgs = ['soql', 'plan', args.query, '--json'];
+        if (args.org) cmdArgs.push('--org', args.org);
+        const { stdout } = await this.#runCliCommand(cmdArgs);
+        return this.#parseCliJson(stdout);
+      }
+
+      case 'sfdt_soql_query': {
+        const cmdArgs = ['soql', 'query', args.query, '--json'];
+        if (args.limit != null) cmdArgs.push('--limit', String(args.limit));
+        if (args.tooling) cmdArgs.push('--tooling');
+        if (args.org) cmdArgs.push('--org', args.org);
         const { stdout } = await this.#runCliCommand(cmdArgs);
         return this.#parseCliJson(stdout);
       }
@@ -757,9 +1626,11 @@ export class SfdtMcpServer {
         const cmdArgs = ['quality'];
         if (args.generateStubs) cmdArgs.push('--generate-stubs');
         if (args.fixPlan) cmdArgs.push('--fix-plan');
+        if (args.apexGuru) cmdArgs.push('--apexguru');
+        if (args.org) cmdArgs.push('--org', args.org);
 
         const { exitCode, stdout, stderr } = await this.#runCliCommand(cmdArgs);
-        const latestPath = path.join(logDir, 'quality-latest.json');
+        const latestPath = path.join(logDir, args.apexGuru ? 'apexguru-latest.json' : 'quality-latest.json');
         if (exitCode === 0 && await fs.pathExists(latestPath)) {
           return await fs.readJson(latestPath);
         }
@@ -821,7 +1692,7 @@ export class SfdtMcpServer {
           SFDT_TARGET_ORG: args.targetOrg,
           SFDT_DRY_RUN: 'true',
         };
-        if (args.manifest) env.SFDT_MANIFEST_PATH = path.resolve(projectRoot, args.manifest);
+        if (args.manifest) env.SFDT_MANIFEST_PATH = resolveInProject(projectRoot, args.manifest, 'manifest');
         if (args.testLevel) env.SFDT_TEST_LEVEL = args.testLevel;
         if (Array.isArray(args.testClasses) && args.testClasses.length > 0) {
           env.SFDT_SPECIFIED_TESTS = args.testClasses.join(' ');
@@ -852,7 +1723,7 @@ export class SfdtMcpServer {
           SFDT_TARGET_ORG: args.targetOrg,
           SFDT_DRY_RUN: args.dryRun ? 'true' : 'false',
         };
-        if (args.manifest) env.SFDT_MANIFEST_PATH = path.resolve(projectRoot, args.manifest);
+        if (args.manifest) env.SFDT_MANIFEST_PATH = resolveInProject(projectRoot, args.manifest, 'manifest');
         if (args.testLevel) env.SFDT_TEST_LEVEL = args.testLevel;
         if (args.destructiveTiming) env.SFDT_DESTRUCTIVE_TIMING = args.destructiveTiming;
         if (Array.isArray(args.testClasses) && args.testClasses.length > 0) {
@@ -941,7 +1812,7 @@ export class SfdtMcpServer {
       }
 
       case 'sfdt_get_parked_result': {
-        return await getParkedResult(args.ref, this.#config);
+        return await getParkedResult(args.ref, config);
       }
 
       default:
@@ -966,7 +1837,8 @@ export class SfdtMcpServer {
   }
 
   async #runCliCommand(args, envOverrides = {}) {
-    const projectRoot = this.#config._projectRoot;
+    const config = this.#callConfig.getStore() ?? this.#config;
+    const projectRoot = config._projectRoot;
     
     // Explicitly run with stdout/stderr captured (never inherit)
     // so we do not corrupt standard stdio channels of the parent MCP process.

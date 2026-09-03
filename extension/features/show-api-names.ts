@@ -14,6 +14,8 @@ import { loadSettings, onSettingsChange, patchSettings, registerSettingsShape } 
 import { showToast } from '../ui/toast.js';
 import { presentView, type ViewHandle } from '../ui/present-view.js';
 import { z } from 'zod';
+import { button } from '../lib/ui-controls.js';
+import { copyToClipboard } from '../ui/clipboard.js';
 
 // The display toggle lives in featureSettings — deliberately NOT
 // settings.features['show-api-names'], which would hide the side-button menu
@@ -210,7 +212,7 @@ function makeApiSpan(doc: Document, text: string): HTMLSpanElement {
   const span = doc.createElement('span');
   span.className = MARKER_CLASS;
   span.textContent = `(${text})`;
-  span.style.cssText = 'font-weight: normal; color: #a9a9a9; margin-left: 0.5rem;';
+  span.style.cssText = 'font-weight: normal; color: var(--sfdt-color-text-faint); margin-left: 0.5rem;';
   return span;
 }
 
@@ -262,6 +264,9 @@ export interface ShowApiNamesOptions {
   doc?: Document;
   win?: Window;
   api?: SalesforceApiClient;
+  /** Open "What writes this field?" for a field of the current record's object
+   * (P4-4). When absent, the panel's field-impact row is hidden. */
+  analyzeFieldImpact?: (objectName: string, fieldApiName: string) => void | Promise<void>;
 }
 
 interface RecordPageContext {
@@ -273,6 +278,7 @@ export function createShowApiNamesFeature(options: ShowApiNamesOptions = {}): Fe
   const doc = options.doc ?? document;
   const win = options.win ?? window;
   const api = options.api ?? getSalesforceApi();
+  const analyzeFieldImpact = options.analyzeFieldImpact;
 
   let active = false;
   let observer: MutationObserver | null = null;
@@ -400,15 +406,6 @@ export function createShowApiNamesFeature(options: ShowApiNamesOptions = {}): Fe
     else if (!on && active) deactivate();
   }
 
-  async function copyToClipboard(text: string, successMessage: string): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(text);
-      showToast(successMessage, { doc, kind: 'success' });
-    } catch {
-      showToast('Copy failed — please allow clipboard access.', { doc, kind: 'error' });
-    }
-  }
-
   function closePanel(): void {
     view?.close();
     view = null;
@@ -419,8 +416,7 @@ export function createShowApiNamesFeature(options: ShowApiNamesOptions = {}): Fe
     const ctx = getContext();
 
     const body = doc.createElement('div');
-    body.style.cssText = 'padding: 16px; display: flex; flex-direction: column; gap: 14px; font-size: 13px;';
-
+    body.classList.add('sfdt-stack', 'sfdt-loose', 'sfdt-prose');
     const toggleLabel = doc.createElement('label');
     toggleLabel.style.cssText = 'display: inline-flex; align-items: center; gap: 8px; cursor: pointer;';
     const toggle = doc.createElement('input');
@@ -432,21 +428,16 @@ export function createShowApiNamesFeature(options: ShowApiNamesOptions = {}): Fe
     body.appendChild(toggleLabel);
 
     const hint = doc.createElement('div');
-    hint.style.cssText = 'color: #54698d; font-size: 12px;';
+    hint.className = 'sfdt-muted';
     hint.textContent = ctx
       ? `Current record: ${ctx.sobjectName} · ${ctx.recordId}`
       : 'Open a Lightning record page to use the copy helpers.';
     body.appendChild(hint);
 
     const buttonRow = doc.createElement('div');
-    buttonRow.style.cssText = 'display: flex; gap: 8px; flex-wrap: wrap;';
+    buttonRow.classList.add('sfdt-row', 'sfdt-wrap');
     const makeButton = (label: string, onClick: () => Promise<void>): HTMLButtonElement => {
-      const btn = doc.createElement('button');
-      btn.textContent = label;
-      btn.disabled = !ctx;
-      btn.style.cssText =
-        'padding: 6px 12px; background: #0070d2; color: #fff; border: 0; border-radius: 4px; cursor: pointer; font-size: 13px;' +
-        (ctx ? '' : ' opacity: 0.5; cursor: not-allowed;');
+      const btn = button({ label, variant: 'primary', small: true, disabled: !ctx, doc });
       btn.addEventListener('click', () => void onClick());
       buttonRow.appendChild(btn);
       return btn;
@@ -454,7 +445,7 @@ export function createShowApiNamesFeature(options: ShowApiNamesOptions = {}): Fe
 
     makeButton('Copy 18-char Id', async () => {
       if (!ctx) return;
-      await copyToClipboard(getLongId(ctx.recordId) || ctx.recordId, 'Record Id copied.');
+      await copyToClipboard(getLongId(ctx.recordId) || ctx.recordId, { doc, label: 'Record Id copied.' });
     });
     makeButton('Copy Apex insert', async () => {
       if (!ctx) return;
@@ -465,7 +456,7 @@ export function createShowApiNamesFeature(options: ShowApiNamesOptions = {}): Fe
           showToast('No createable field values found on this record.', { doc, kind: 'warning' });
           return;
         }
-        await copyToClipboard(statement, 'Apex insert statement copied.');
+        await copyToClipboard(statement, { doc, label: 'Apex insert statement copied.' });
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), { doc, kind: 'error' });
       }
@@ -484,15 +475,76 @@ export function createShowApiNamesFeature(options: ShowApiNamesOptions = {}): Fe
           showToast('No queryable fields found on this record.', { doc, kind: 'warning' });
           return;
         }
-        await copyToClipboard(statement, 'SOQL query copied.');
+        await copyToClipboard(statement, { doc, label: 'SOQL query copied.' });
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), { doc, kind: 'error' });
       }
     });
     body.appendChild(buttonRow);
 
+    // P4-4 entry point: pick any field of this record's object and ask what
+    // writes it. The analysis lives in features/field-impact.ts; this panel only
+    // launches it. Hidden entirely when the hook isn't wired or we're not on a
+    // record page (no object to scope the picker to).
+    if (analyzeFieldImpact && ctx) {
+      const impactRow = doc.createElement('div');
+      impactRow.classList.add('sfdt-row', 'sfdt-wrap', 'sfdt-bottom');
+      const selectWrap = doc.createElement('div');
+      selectWrap.classList.add('sfdt-stack', 'sfdt-tight');
+      const selectLabel = doc.createElement('label');
+      selectLabel.textContent = 'Field impact';
+      selectLabel.htmlFor = 'sfdt-show-api-names-impact-field';
+      selectLabel.className = 'sfdt-muted';
+      const fieldSelect = doc.createElement('select');
+      fieldSelect.id = 'sfdt-show-api-names-impact-field';
+      fieldSelect.setAttribute('aria-label', `Choose a ${ctx.sobjectName} field to analyse`);
+      fieldSelect.className = 'sfdt-field sfdt-auto';
+      const loadingOption = doc.createElement('option');
+      loadingOption.value = '';
+      loadingOption.textContent = 'Loading fields…';
+      fieldSelect.appendChild(loadingOption);
+      fieldSelect.disabled = true;
+      selectWrap.append(selectLabel, fieldSelect);
+
+      const impactBtn = button({
+        label: 'What writes this field?',
+        iconName: 'link',
+        variant: 'primary',
+        small: true,
+        disabled: true,
+        doc,
+      });
+      impactBtn.addEventListener('click', () => {
+        if (!fieldSelect.value) return;
+        void analyzeFieldImpact(ctx.sobjectName, fieldSelect.value);
+      });
+
+      impactRow.append(selectWrap, impactBtn);
+      body.appendChild(impactRow);
+
+      void fetchDescribe(ctx.sobjectName)
+        .then((describe) => {
+          const fields = [...(describe.fields ?? [])].sort((a, b) =>
+            (a.label || a.name).localeCompare(b.label || b.name),
+          );
+          fieldSelect.removeChild(loadingOption);
+          for (const f of fields) {
+            const option = doc.createElement('option');
+            option.value = f.name;
+            option.textContent = f.label && f.label !== f.name ? `${f.label} (${f.name})` : f.name;
+            fieldSelect.appendChild(option);
+          }
+          fieldSelect.disabled = fields.length === 0;
+          impactBtn.disabled = fields.length === 0;
+        })
+        .catch(() => {
+          loadingOption.textContent = 'Could not load fields';
+        });
+    }
+
     view = presentView({
-      title: '🏷️ Show API Names',
+      title: 'Show API Names',
+      iconName: 'tag',
       body,
       doc,
       width: '480px',

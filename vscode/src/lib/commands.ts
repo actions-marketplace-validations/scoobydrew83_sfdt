@@ -101,7 +101,7 @@ export const COMMAND_GROUPS: CommandGroup[] = [
           { id: 'audit-mfa', label: 'MFA Coverage', detail: 'Users without MFA', args: ['audit', 'mfa'], refreshes: 'audit' },
           { id: 'audit-unused-apex', label: 'Unused Apex', detail: 'Apex classes with no coverage', args: ['audit', 'unused-apex'], refreshes: 'audit' },
           { id: 'audit-inactive-users', label: 'Inactive Users', detail: 'Users with no recent login', args: ['audit', 'inactive-users'], refreshes: 'audit' },
-          { id: 'audit-api-versions', label: 'API Versions', detail: 'Deprecated API versions + org ceiling (Apex, triggers, Flows)', args: ['audit', 'api-versions'], refreshes: 'audit' },
+          { id: 'audit-api-versions', label: 'API Versions', detail: 'Deprecated API versions + org ceiling (Apex, triggers, Flows, LWC, Aura)', args: ['audit', 'api-versions'], refreshes: 'audit' },
           { id: 'audit-inactive-flows', label: 'Inactive Flows', detail: 'Flows with no active version', args: ['audit', 'inactive-flows'], refreshes: 'audit' },
           { id: 'audit-unused-permsets', label: 'Unused Permission Sets', detail: 'Permission sets with no assignment', args: ['audit', 'unused-permsets'], refreshes: 'audit' },
           { id: 'audit-connected-apps', label: 'Connected Apps', detail: 'Connected apps permitting all users', args: ['audit', 'connected-apps'], refreshes: 'audit' },
@@ -128,7 +128,7 @@ export const COMMAND_GROUPS: CommandGroup[] = [
         ],
       },
       { id: 'notify-monitor', label: 'Send Org Health to Notifications', detail: 'Push the latest monitor snapshot to configured channels', args: ['notify', 'snapshot', '--type', 'monitor'], icon: 'bell' },
-      { id: 'notify', label: 'Send Notification (event)', detail: 'Send a lifecycle event to configured channels: deploy-success | deploy-failure | test-failure | release-created | snapshot', args: ['notify'], argsIncomplete: true, icon: 'bell' },
+      { id: 'notify', label: 'Send Notification (event)', detail: 'Send a lifecycle event to configured channels: deploy-success | deploy-failure | test-failure | release-created | harness-escalation | snapshot', args: ['notify'], argsIncomplete: true, icon: 'bell' },
       { id: 'backup', label: 'Backup Metadata', detail: 'Retrieve a full metadata backup', args: ['monitor', 'backup'], destructive: true, icon: 'archive' },
       { id: 'scan', label: 'Scan Inventory', detail: 'Fetch the org metadata inventory', args: ['scan'], refreshes: 'scan', icon: 'search' },
       { id: 'drift', label: 'Detect Drift', detail: 'Compare local source against the org', args: ['drift'], refreshes: 'drift', icon: 'git-compare' },
@@ -146,7 +146,30 @@ export const COMMAND_GROUPS: CommandGroup[] = [
       { id: 'test-lwc', label: 'Run LWC Tests', detail: 'Run the project\'s LWC (Jest) unit tests locally', args: ['test', '--lwc'], noOrg: true, icon: 'beaker' },
       { id: 'agent-test', label: 'Agent Test (Agentforce)', detail: 'Run an Agentforce agent test as a CI gate (sf agent test run) — append the AiEvaluationDefinition API name', args: ['agent-test', '--spec'], argsIncomplete: true, icon: 'hubot' },
       { id: 'coverage', label: 'Code Coverage', detail: 'Report Apex code coverage (org-wide + per-class)', args: ['coverage'], icon: 'shield' },
+      {
+        id: 'apex', label: 'Apex Observability', detail: 'Trace flags, debug logs, Anonymous Apex', icon: 'debug',
+        children: [
+          { id: 'apex-trace-start', label: 'Trace: Start', detail: 'Start a USER_DEBUG trace flag for the authenticated user', args: ['apex', 'trace', 'start'], destructive: true },
+          { id: 'apex-trace-list', label: 'Trace: List', detail: 'List trace flags in the org (read-only)', args: ['apex', 'trace', 'list'] },
+          { id: 'apex-trace-stop', label: 'Trace: Stop', detail: 'Delete the authenticated user\'s USER_DEBUG trace flags', args: ['apex', 'trace', 'stop'], destructive: true },
+          { id: 'apex-logs-list', label: 'Logs: List', detail: 'List recent Apex debug logs', args: ['apex', 'logs', 'list'] },
+          { id: 'apex-logs-get', label: 'Logs: Get', detail: 'Retrieve one debug log body — append the log Id', args: ['apex', 'logs', 'get'], argsIncomplete: true },
+          { id: 'apex-logs-watch', label: 'Logs: Watch', detail: 'Tail new debug logs (bounded, 5-minute default window)', args: ['apex', 'logs', 'watch'] },
+          { id: 'apex-run', label: 'Run Anonymous Apex', detail: 'Execute an Apex script file in the org — append --file <path>', args: ['apex', 'run'], argsIncomplete: true, destructive: true },
+        ],
+      },
       { id: 'dependencies', label: 'Dependencies', detail: 'Show metadata dependencies for a component', args: ['dependencies'], icon: 'references' },
+      {
+        id: 'soql', label: 'SOQL Toolkit', detail: 'Schema search/describe, relationships, query validation, plans, bounded execution', icon: 'database',
+        children: [
+          { id: 'soql-search', label: 'Search Schema', detail: 'Find sObjects by name — append a search term', args: ['soql', 'search'], argsIncomplete: true },
+          { id: 'soql-describe', label: 'Describe sObject', detail: 'Fields, picklists, and child relationships — append an sObject API name', args: ['soql', 'describe'], argsIncomplete: true },
+          { id: 'soql-relationships', label: 'Relationships', detail: 'Parent lookups and child relationships — append an sObject API name', args: ['soql', 'relationships'], argsIncomplete: true },
+          { id: 'soql-validate', label: 'Validate Query', detail: 'Validate SOQL without executing it — append the quoted query', args: ['soql', 'validate'], argsIncomplete: true },
+          { id: 'soql-plan', label: 'Query Plan', detail: 'Fetch org query plans (never executes) — append the quoted query', args: ['soql', 'plan'], argsIncomplete: true },
+          { id: 'soql-query', label: 'Run Query (bounded)', detail: 'Execute SOQL with the configured row bound — append the quoted query', args: ['soql', 'query'], argsIncomplete: true },
+        ],
+      },
       { id: 'review', label: 'Code Review', detail: 'AI review of the current diff', args: ['review'], icon: 'comment-discussion' },
       {
         id: 'flow', label: 'Flow Analysis', detail: 'Analyze Flows', icon: 'type-hierarchy',
@@ -182,11 +205,50 @@ export const COMMAND_GROUPS: CommandGroup[] = [
     docsUrl: DOCS.configUtils,
     entries: [
       {
+        id: 'permissions', label: 'Permissions', detail: 'Object and field access granted by profiles and permission sets', icon: 'shield',
+        children: [
+          { id: 'permissions-matrix', label: 'Matrix', detail: 'What each profile and permission set grants', args: ['permissions', 'matrix'] },
+          { id: 'permissions-drift', label: 'Drift vs Source', detail: 'Compare org grants against the repository', args: ['permissions', 'drift'] },
+        ],
+      },
+      {
+        id: 'packages', label: 'Packages', detail: 'Installed package inventory and cross-org drift', icon: 'package',
+        children: [
+          { id: 'packages-list', label: 'List', detail: 'Installed packages with versions and notes', args: ['packages', 'list'] },
+          { id: 'packages-compare', label: 'Compare Orgs', detail: 'Version drift between two orgs', args: ['packages', 'compare'] },
+        ],
+      },
+      {
+        id: 'events', label: 'Platform Events', detail: 'Platform Events and Change Data Capture', icon: 'radio-tower',
+        children: [
+          { id: 'events-list', label: 'List Channels', detail: 'Every subscribable channel in the org', args: ['events', 'list'] },
+          { id: 'events-tail', label: 'Tail', detail: 'Subscribe and print events as they arrive', args: ['events', 'tail'] },
+          { id: 'events-publish', label: 'Publish', detail: 'Publish one platform event', args: ['events', 'publish'], destructive: true },
+        ],
+      },
+      {
+        id: 'field', label: 'Field Usage', detail: 'Analyze how a field is used across an org', icon: 'search',
+        children: [
+          { id: 'field-impact', label: 'Impact', detail: 'Show what writes a field (flows, field updates, Apex)', args: ['field', 'impact'] },
+          { id: 'field-usage', label: 'Usage Sweep', detail: 'Find unreferenced fields on an object', args: ['field', 'usage'] },
+          { id: 'field-usage-offline', label: 'Usage Sweep (repo)', detail: 'Find unreferenced fields from source, no org needed', args: ['field', 'usage', '--offline'] },
+        ],
+      },
+      {
+        id: 'record', label: 'Record', detail: 'Read, edit, or clone a single record', icon: 'symbol-field',
+        children: [
+          { id: 'record-get', label: 'Get', detail: 'Read a record and show what is editable', args: ['record', 'get'] },
+          { id: 'record-edit', label: 'Edit', detail: 'Update fields on a record', args: ['record', 'edit'], destructive: true },
+          { id: 'record-clone', label: 'Clone', detail: 'Create a copy of a record', args: ['record', 'clone'], destructive: true },
+        ],
+      },
+      {
         id: 'data', label: 'Data Sets', detail: 'Manage data sets', icon: 'database',
         children: [
           { id: 'data-list', label: 'List', detail: 'List configured data sets', args: ['data', 'list'] },
           { id: 'data-export', label: 'Export', detail: 'Export a data set from the org', args: ['data', 'export'] },
           { id: 'data-import', label: 'Import', detail: 'Import a data set into the org', args: ['data', 'import'] },
+          { id: 'data-load', label: 'Load (Bulk API)', detail: 'Load a bulk data set into the org over Bulk API v2', args: ['data', 'load'], destructive: true },
           { id: 'data-delete', label: 'Delete', detail: 'Bulk-delete a data set in the org', args: ['data', 'delete'], destructive: true },
         ],
       },

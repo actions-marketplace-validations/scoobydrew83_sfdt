@@ -92,6 +92,19 @@ export const COMMAND_POLICY = {
     surfaces: { gui: true, vscode: true, chrome: false },
     mcpTools: {},
   },
+  apex: {
+    mutating: true, // trace-flag create/delete and Anonymous Apex change org state
+    requiresProject: true,
+    requiresOrg: true,
+    supportsJson: true,
+    docsCategory: 'testing-quality',
+    surfaces: { gui: false, vscode: true, chrome: false },
+    mcpTools: {
+      sfdt_apex_logs: { mutating: false }, // log list/retrieve is read-only
+      sfdt_apex_trace: { mutating: true }, // start/stop write TraceFlag records
+      sfdt_apex_run: { mutating: true }, // Anonymous Apex executes code in the org
+    },
+  },
   pull: {
     mutating: true, // overwrites local source from the org
     requiresProject: true,
@@ -309,6 +322,104 @@ export const COMMAND_POLICY = {
     surfaces: { gui: true, vscode: true, chrome: false },
     mcpTools: { sfdt_docs: { mutating: false } },
   },
+  record: {
+    mutating: true, // edit/clone write records
+    requiresProject: true,
+    requiresOrg: true,
+    supportsJson: true,
+    docsCategory: 'org-health',
+    surfaces: { gui: false, vscode: true, chrome: true },
+    mcpTools: {
+      sfdt_record_get: { mutating: false },
+      sfdt_record_edit: { mutating: true },
+      sfdt_record_clone: { mutating: true },
+    },
+  },
+  field: {
+    mutating: false, // read-only analysis over Tooling queries
+    requiresProject: true,
+    requiresOrg: true,
+    supportsJson: true,
+    docsCategory: 'metadata',
+    surfaces: { gui: false, vscode: true, chrome: true },
+    mcpTools: {
+      sfdt_field_impact: { mutating: false },
+      sfdt_field_usage: { mutating: false },
+    },
+  },
+  permissions: {
+    // `grant`/`revoke`/`fix` change who can see and edit org data.
+    mutating: true,
+    requiresProject: true,
+    requiresOrg: true,
+    supportsJson: true,
+    docsCategory: 'org-health',
+    surfaces: { gui: false, vscode: true, chrome: false },
+    mcpTools: {
+      sfdt_permissions_matrix: { mutating: false },
+      sfdt_permissions_drift: { mutating: false },
+      sfdt_permissions_grant: { mutating: true },
+      sfdt_permissions_fix: { mutating: true },
+    },
+  },
+  automation: {
+    // Toggling automation changes how the org behaves for every user.
+    mutating: true,
+    requiresProject: true,
+    requiresOrg: true,
+    supportsJson: true,
+    docsCategory: 'org-health',
+    surfaces: { gui: false, vscode: true, chrome: false },
+    mcpTools: {
+      sfdt_automation_list: { mutating: false },
+      sfdt_automation_set: { mutating: true },
+    },
+  },
+  ledger: {
+    // `undo` reverses a recorded org change, which is itself an org write.
+    mutating: true,
+    requiresProject: true,
+    // Reading and verifying the ledger is entirely local; only `undo` touches
+    // an org, and it gets the org from the entry it is reversing.
+    requiresOrg: false,
+    supportsJson: true,
+    docsCategory: 'config-utils',
+    surfaces: { gui: false, vscode: true, chrome: false },
+    mcpTools: {
+      sfdt_ledger_list: { mutating: false },
+      sfdt_ledger_undo: { mutating: true },
+    },
+  },
+  packages: {
+    // `note` writes .sfdt/packages.json, a committed repo file. `list` and
+    // `compare` are read-only.
+    mutating: true,
+    requiresProject: true,
+    requiresOrg: true,
+    supportsJson: true,
+    docsCategory: 'org-health',
+    surfaces: { gui: true, vscode: true, chrome: false },
+    mcpTools: {
+      sfdt_packages_list: { mutating: false },
+      sfdt_packages_compare: { mutating: false },
+      sfdt_packages_note: { mutating: true },
+    },
+  },
+  events: {
+    // `publish` writes an event to the org's event bus. `list` and `tail` are
+    // read-only, but the command as a whole can mutate.
+    mutating: true,
+    requiresProject: true,
+    requiresOrg: true,
+    supportsJson: true,
+    docsCategory: 'org-health',
+    surfaces: { gui: false, vscode: true, chrome: true },
+    mcpTools: {
+      sfdt_events_list: { mutating: false },
+      sfdt_events_tail: { mutating: false },
+      sfdt_events_publish: { mutating: true },
+    },
+  },
   data: {
     mutating: true, // import/delete change org data
     requiresProject: true,
@@ -317,8 +428,21 @@ export const COMMAND_POLICY = {
     docsCategory: 'org-health',
     surfaces: { gui: true, vscode: true, chrome: false },
     mcpTools: {
+      // Deliberately un-gated (sfdt-private#6): it reads a queries.json, runs
+      // SOQL, and writes results under the data dir — no org mutation.
+      //
+      // What the fix closed is the *set name*: it is validated at the argv
+      // boundary and again inside dataSetDir(). What it does NOT close is
+      // `config.data.dir` itself, which dataSetDir() honours absolutely
+      // (data-runner.js:44) and config-trust.js does not strip — so a cloned
+      // repo's committed config can point the data dir out of the project.
+      // Not currently exploitable (export/import/delete all short-circuit on a
+      // queries.json or *-plan.json that must already exist there, which the
+      // repo author does not control), but the containment claim stops at the
+      // set name and this comment should not read wider than it is.
       sfdt_data_export: { mutating: false },
       sfdt_data_import: { mutating: true },
+      sfdt_data_load: { mutating: true },
       sfdt_data_delete: { mutating: true },
     },
   },
@@ -452,5 +576,20 @@ export const COMMAND_POLICY = {
     docsCategory: 'org-health',
     surfaces: { gui: false, vscode: true, chrome: true }, // chrome = the org-side api-version-audit feature
     mcpTools: { sfdt_api_versions: { mutating: false } },
+  },
+  soql: {
+    mutating: false, // read-only query/schema lifecycle; exports are regenerable local files
+    requiresProject: true,
+    requiresOrg: true, // `validate --local-only` works offline, but the primary path queries the org
+    supportsJson: true,
+    docsCategory: 'metadata',
+    surfaces: { gui: true, vscode: true, chrome: false }, // gui = the SOQL Console page (D-4)
+    mcpTools: {
+      sfdt_soql_search: { mutating: false },
+      sfdt_soql_describe: { mutating: false },
+      sfdt_soql_validate: { mutating: false },
+      sfdt_soql_plan: { mutating: false },
+      sfdt_soql_query: { mutating: false },
+    },
   },
 };

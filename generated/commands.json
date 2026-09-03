@@ -438,6 +438,374 @@
       "source": "src/commands/agent-test.js"
     },
     {
+      "id": "apex",
+      "path": [
+        "apex"
+      ],
+      "description": "Apex observability — trace flags, debug log retrieve/watch, Anonymous Apex execution (complements `sfdt test`)",
+      "aliases": [],
+      "hidden": false,
+      "arguments": [],
+      "options": [],
+      "subcommands": [
+        {
+          "id": "apex trace",
+          "path": [
+            "apex",
+            "trace"
+          ],
+          "description": "Manage Apex debug trace flags (Tooling API)",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [],
+          "options": [],
+          "subcommands": [
+            {
+              "id": "apex trace start",
+              "path": [
+                "apex",
+                "trace",
+                "start"
+              ],
+              "description": "Start a USER_DEBUG trace flag for a user (creates the sfdt debug level on demand)",
+              "aliases": [],
+              "hidden": false,
+              "arguments": [],
+              "options": [
+                {
+                  "flags": "--org <alias>",
+                  "name": "org",
+                  "required": false,
+                  "default": null,
+                  "description": "Org alias (defaults to config.defaultOrg)"
+                },
+                {
+                  "flags": "--user <username>",
+                  "name": "user",
+                  "required": false,
+                  "default": null,
+                  "description": "Username to trace (defaults to the authenticated user)"
+                },
+                {
+                  "flags": "--duration <minutes>",
+                  "name": "duration",
+                  "required": false,
+                  "default": "60",
+                  "description": "Trace window in minutes (max 1440 = 24 h)"
+                },
+                {
+                  "flags": "--level <developerName>",
+                  "name": "level",
+                  "required": false,
+                  "default": null,
+                  "description": "DebugLevel DeveloperName (default: SFDT_Trace, created if missing)"
+                },
+                {
+                  "flags": "--json",
+                  "name": "json",
+                  "required": false,
+                  "default": null,
+                  "description": "Emit structured JSON to stdout"
+                }
+              ],
+              "subcommands": []
+            },
+            {
+              "id": "apex trace list",
+              "path": [
+                "apex",
+                "trace",
+                "list"
+              ],
+              "description": "List trace flags in the org (read-only)",
+              "aliases": [],
+              "hidden": false,
+              "arguments": [],
+              "options": [
+                {
+                  "flags": "--org <alias>",
+                  "name": "org",
+                  "required": false,
+                  "default": null,
+                  "description": "Org alias (defaults to config.defaultOrg)"
+                },
+                {
+                  "flags": "--json",
+                  "name": "json",
+                  "required": false,
+                  "default": null,
+                  "description": "Emit structured JSON to stdout"
+                }
+              ],
+              "subcommands": []
+            },
+            {
+              "id": "apex trace stop",
+              "path": [
+                "apex",
+                "trace",
+                "stop"
+              ],
+              "description": "Delete USER_DEBUG trace flags for a user (or --all for every user)",
+              "aliases": [],
+              "hidden": false,
+              "arguments": [],
+              "options": [
+                {
+                  "flags": "--org <alias>",
+                  "name": "org",
+                  "required": false,
+                  "default": null,
+                  "description": "Org alias (defaults to config.defaultOrg)"
+                },
+                {
+                  "flags": "--user <username>",
+                  "name": "user",
+                  "required": false,
+                  "default": null,
+                  "description": "Username whose flags to delete (defaults to the authenticated user)"
+                },
+                {
+                  "flags": "--all",
+                  "name": "all",
+                  "required": false,
+                  "default": null,
+                  "description": "Delete every USER_DEBUG trace flag in the org"
+                },
+                {
+                  "flags": "--json",
+                  "name": "json",
+                  "required": false,
+                  "default": null,
+                  "description": "Emit structured JSON to stdout"
+                }
+              ],
+              "subcommands": []
+            }
+          ]
+        },
+        {
+          "id": "apex logs",
+          "path": [
+            "apex",
+            "logs"
+          ],
+          "description": "Retrieve and watch Apex debug logs (read-only)",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [],
+          "options": [],
+          "subcommands": [
+            {
+              "id": "apex logs list",
+              "path": [
+                "apex",
+                "logs",
+                "list"
+              ],
+              "description": "List recent debug logs (newest first)",
+              "aliases": [],
+              "hidden": false,
+              "arguments": [],
+              "options": [
+                {
+                  "flags": "--org <alias>",
+                  "name": "org",
+                  "required": false,
+                  "default": null,
+                  "description": "Org alias (defaults to config.defaultOrg)"
+                },
+                {
+                  "flags": "--limit <n>",
+                  "name": "limit",
+                  "required": false,
+                  "default": "20",
+                  "description": "Maximum logs to return"
+                },
+                {
+                  "flags": "--user <name>",
+                  "name": "user",
+                  "required": false,
+                  "default": null,
+                  "description": "Only logs generated by this user (display name)"
+                },
+                {
+                  "flags": "--json",
+                  "name": "json",
+                  "required": false,
+                  "default": null,
+                  "description": "Emit structured JSON to stdout"
+                }
+              ],
+              "subcommands": []
+            },
+            {
+              "id": "apex logs get",
+              "path": [
+                "apex",
+                "logs",
+                "get"
+              ],
+              "description": "Retrieve one debug log body (print, or save raw with --output)",
+              "aliases": [],
+              "hidden": false,
+              "arguments": [
+                {
+                  "name": "logId",
+                  "required": true,
+                  "variadic": false,
+                  "description": ""
+                }
+              ],
+              "options": [
+                {
+                  "flags": "--org <alias>",
+                  "name": "org",
+                  "required": false,
+                  "default": null,
+                  "description": "Org alias (defaults to config.defaultOrg)"
+                },
+                {
+                  "flags": "--output <file>",
+                  "name": "output",
+                  "required": false,
+                  "default": null,
+                  "description": "Write the raw log body to a file"
+                },
+                {
+                  "flags": "--json",
+                  "name": "json",
+                  "required": false,
+                  "default": null,
+                  "description": "Emit structured JSON to stdout"
+                }
+              ],
+              "subcommands": []
+            },
+            {
+              "id": "apex logs watch",
+              "path": [
+                "apex",
+                "logs",
+                "watch"
+              ],
+              "description": "Tail new debug logs — bounded by --duration/--max so it is CI-safe (0 = until interrupted)",
+              "aliases": [],
+              "hidden": false,
+              "arguments": [],
+              "options": [
+                {
+                  "flags": "--org <alias>",
+                  "name": "org",
+                  "required": false,
+                  "default": null,
+                  "description": "Org alias (defaults to config.defaultOrg)"
+                },
+                {
+                  "flags": "--interval <seconds>",
+                  "name": "interval",
+                  "required": false,
+                  "default": "5",
+                  "description": "Poll interval"
+                },
+                {
+                  "flags": "--duration <seconds>",
+                  "name": "duration",
+                  "required": false,
+                  "default": "300",
+                  "description": "Total watch window; 0 = until interrupted"
+                },
+                {
+                  "flags": "--max <n>",
+                  "name": "max",
+                  "required": false,
+                  "default": null,
+                  "description": "Stop after this many new logs"
+                },
+                {
+                  "flags": "--no-body",
+                  "name": "body",
+                  "required": false,
+                  "default": null,
+                  "description": "Report new log metadata without fetching bodies"
+                },
+                {
+                  "flags": "--json",
+                  "name": "json",
+                  "required": false,
+                  "default": null,
+                  "description": "Emit a structured JSON summary to stdout when the watch ends"
+                }
+              ],
+              "subcommands": []
+            }
+          ]
+        },
+        {
+          "id": "apex run",
+          "path": [
+            "apex",
+            "run"
+          ],
+          "description": "Execute Anonymous Apex from --file or stdin (mutating — code runs in the org)",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--file <path>",
+              "name": "file",
+              "required": false,
+              "default": null,
+              "description": "Path to an Apex code file"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        }
+      ],
+      "mutating": true,
+      "requiresProject": true,
+      "requiresOrg": true,
+      "supportsJson": true,
+      "docsCategory": "testing-quality",
+      "surfaces": {
+        "cli": true,
+        "sfPlugin": true,
+        "gui": false,
+        "vscode": true,
+        "chrome": false
+      },
+      "mcpTools": [
+        {
+          "name": "sfdt_apex_logs",
+          "mutating": false
+        },
+        {
+          "name": "sfdt_apex_trace",
+          "mutating": true
+        },
+        {
+          "name": "sfdt_apex_run",
+          "mutating": true
+        }
+      ],
+      "source": "src/commands/apex.js"
+    },
+    {
       "id": "pull",
       "path": [
         "pull"
@@ -538,13 +906,6 @@
           "description": "Also write the Code Analyzer v5 results to a file; the format follows the extension (e.g. .sarif for code-scanning upload)"
         },
         {
-          "flags": "--allow-legacy-analyzer",
-          "name": "allowLegacyAnalyzer",
-          "required": false,
-          "default": null,
-          "description": "Permit the legacy Code Analyzer v4 (sf scanner run) when v5 is unavailable — results are non-authoritative (also: config quality.analyzer.allowLegacyV4)"
-        },
-        {
           "flags": "--dry-run",
           "name": "dryRun",
           "required": false,
@@ -573,11 +934,32 @@
           "description": "Run only the RunRelevantTests hint check: flag @IsTest classes with no @IsTest(testFor=...) annotation (Spring '26)"
         },
         {
+          "flags": "--apexguru",
+          "name": "apexguru",
+          "required": false,
+          "default": null,
+          "description": "Run only the ApexGuru org-side analysis check (license/edition-gated; degrades to skipped, never an error)"
+        },
+        {
+          "flags": "--skip-apexguru",
+          "name": "skipApexguru",
+          "required": false,
+          "default": null,
+          "description": "Skip the additive ApexGuru org-side check during analyzer runs"
+        },
+        {
+          "flags": "--org <alias>",
+          "name": "org",
+          "required": false,
+          "default": null,
+          "description": "Target org for the ApexGuru check (defaults to defaultOrg from .sfdt/config.json)"
+        },
+        {
           "flags": "--json",
           "name": "json",
           "required": false,
           "default": null,
-          "description": "Emit structured JSON to stdout (only honoured with --api67 / --test-hints)"
+          "description": "Emit structured JSON to stdout (only honoured with --api67 / --test-hints / --apexguru)"
         }
       ],
       "subcommands": [],
@@ -787,7 +1169,7 @@
       "path": [
         "notify"
       ],
-      "description": "Send a notification (events: deploy-success, deploy-failure, test-failure, release-created, snapshot)",
+      "description": "Send a notification (events: deploy-success, deploy-failure, test-failure, release-created, harness-escalation, snapshot)",
       "aliases": [],
       "hidden": false,
       "arguments": [
@@ -2721,7 +3103,7 @@
       "path": [
         "data"
       ],
-      "description": "Import/export org data sets (native sf tree commands) for sandbox & scratch seeding",
+      "description": "Import/export org data sets (sf tree commands, or Bulk API v2 via `load`) for sandbox & scratch seeding",
       "aliases": [],
       "hidden": false,
       "arguments": [],
@@ -2819,6 +3201,76 @@
           "subcommands": []
         },
         {
+          "id": "data load",
+          "path": [
+            "data",
+            "load"
+          ],
+          "description": "Load a bulk data set into an org over Bulk API v2 (sf data import|upsert bulk)",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "set",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--wait <minutes>",
+              "name": "wait",
+              "required": false,
+              "default": null,
+              "description": "Minutes to wait for each job (default config.data.bulk.waitMinutes, or 10)"
+            },
+            {
+              "flags": "--async",
+              "name": "async",
+              "required": false,
+              "default": null,
+              "description": "Queue each job and return immediately instead of waiting"
+            },
+            {
+              "flags": "--line-ending <LF|CRLF>",
+              "name": "lineEnding",
+              "required": false,
+              "default": null,
+              "description": "CSV line ending (default config.data.bulk.lineEnding, or sf's own default)"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            },
+            {
+              "flags": "-y, --yes",
+              "name": "yes",
+              "required": false,
+              "default": null,
+              "description": "Skip the confirmation prompt (required for non-interactive use)"
+            },
+            {
+              "flags": "--production",
+              "name": "production",
+              "required": false,
+              "default": null,
+              "description": "Acknowledge that the target org is production"
+            }
+          ],
+          "subcommands": []
+        },
+        {
           "id": "data delete",
           "path": [
             "data",
@@ -2856,6 +3308,13 @@
               "required": false,
               "default": null,
               "description": "Skip the confirmation prompt (required for non-interactive use)"
+            },
+            {
+              "flags": "--production",
+              "name": "production",
+              "required": false,
+              "default": null,
+              "description": "Acknowledge that the target org is production"
             }
           ],
           "subcommands": []
@@ -2880,6 +3339,10 @@
         },
         {
           "name": "sfdt_data_import",
+          "mutating": true
+        },
+        {
+          "name": "sfdt_data_load",
           "mutating": true
         },
         {
@@ -3204,7 +3667,7 @@
             "extension",
             "install-host"
           ],
-          "description": "Install the Chrome native messaging host manifest for the SFDT SF Helper extension",
+          "description": "Install the Chrome native messaging host manifest for the SFDT for Salesforce extension",
           "aliases": [],
           "hidden": false,
           "arguments": [],
@@ -4153,6 +4616,1787 @@
         }
       ],
       "source": "src/commands/versions.js"
+    },
+    {
+      "id": "soql",
+      "path": [
+        "soql"
+      ],
+      "description": "SOQL/SOSL toolkit — schema search/describe, relationships, query validation, plans, bounded execution",
+      "aliases": [],
+      "hidden": false,
+      "arguments": [],
+      "options": [],
+      "subcommands": [
+        {
+          "id": "soql search",
+          "path": [
+            "soql",
+            "search"
+          ],
+          "description": "Find sObjects by name (schema search across the org inventory)",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "term",
+              "required": false,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--category <cat>",
+              "name": "category",
+              "required": false,
+              "default": "all",
+              "description": "all | custom | standard"
+            },
+            {
+              "flags": "--limit <n>",
+              "name": "limit",
+              "required": false,
+              "default": null,
+              "description": "Maximum matches to return (default 100)"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "soql describe",
+          "path": [
+            "soql",
+            "describe"
+          ],
+          "description": "Describe an sObject: fields, types, picklists, and child relationships",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "sobject",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--filter <term>",
+              "name": "filter",
+              "required": false,
+              "default": null,
+              "description": "Only show fields whose API name or label contains this substring"
+            },
+            {
+              "flags": "--tooling",
+              "name": "tooling",
+              "required": false,
+              "default": null,
+              "description": "Describe a Tooling API object"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "soql relationships",
+          "path": [
+            "soql",
+            "relationships"
+          ],
+          "description": "Discover parent lookups (dot notation) and child relationships (subqueries) of an sObject",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "sobject",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--direction <dir>",
+              "name": "direction",
+              "required": false,
+              "default": "both",
+              "description": "parent | child | both"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "soql validate",
+          "path": [
+            "soql",
+            "validate"
+          ],
+          "description": "Validate a SOQL query without executing it (local checks + an org LIMIT 0 round-trip)",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "query",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--local-only",
+              "name": "localOnly",
+              "required": false,
+              "default": null,
+              "description": "Skip the org round-trip even when an org is configured"
+            },
+            {
+              "flags": "--tooling",
+              "name": "tooling",
+              "required": false,
+              "default": null,
+              "description": "Validate against the Tooling API"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "soql plan",
+          "path": [
+            "soql",
+            "plan"
+          ],
+          "description": "Fetch the org query plans for a SOQL query (REST explain — the query is never executed)",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "query",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--api-version <ver>",
+              "name": "apiVersion",
+              "required": false,
+              "default": null,
+              "description": "REST API version (default: sourceApiVersion from sfdx-project.json)"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "soql query",
+          "path": [
+            "soql",
+            "query"
+          ],
+          "description": "Execute a SOQL query with a row bound enforced (never unbounded); optionally export the rows",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "soql",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--limit <n>",
+              "name": "limit",
+              "required": false,
+              "default": null,
+              "description": "Row bound (default config soql.defaultLimit, clamped to soql.maxLimit)"
+            },
+            {
+              "flags": "--tooling",
+              "name": "tooling",
+              "required": false,
+              "default": null,
+              "description": "Query the Tooling API"
+            },
+            {
+              "flags": "--all-rows",
+              "name": "allRows",
+              "required": false,
+              "default": null,
+              "description": "Include deleted and archived rows"
+            },
+            {
+              "flags": "--out <file>",
+              "name": "out",
+              "required": false,
+              "default": null,
+              "description": "Export the raw records to a file (.json or .csv)"
+            },
+            {
+              "flags": "--format <fmt>",
+              "name": "format",
+              "required": false,
+              "default": null,
+              "description": "Export format: json | csv (default: from --out extension)"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "soql sosl",
+          "path": [
+            "soql",
+            "sosl"
+          ],
+          "description": "Execute a SOSL search (FIND {…}) with a row bound enforced; optionally export the rows",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "search",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--limit <n>",
+              "name": "limit",
+              "required": false,
+              "default": null,
+              "description": "Row bound (default config soql.defaultLimit, clamped to soql.maxLimit)"
+            },
+            {
+              "flags": "--out <file>",
+              "name": "out",
+              "required": false,
+              "default": null,
+              "description": "Export the raw records to a file (.json or .csv)"
+            },
+            {
+              "flags": "--format <fmt>",
+              "name": "format",
+              "required": false,
+              "default": null,
+              "description": "Export format: json | csv (default: from --out extension)"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        }
+      ],
+      "mutating": false,
+      "requiresProject": true,
+      "requiresOrg": true,
+      "supportsJson": true,
+      "docsCategory": "metadata",
+      "surfaces": {
+        "cli": true,
+        "sfPlugin": true,
+        "gui": true,
+        "vscode": true,
+        "chrome": false
+      },
+      "mcpTools": [
+        {
+          "name": "sfdt_soql_search",
+          "mutating": false
+        },
+        {
+          "name": "sfdt_soql_describe",
+          "mutating": false
+        },
+        {
+          "name": "sfdt_soql_validate",
+          "mutating": false
+        },
+        {
+          "name": "sfdt_soql_plan",
+          "mutating": false
+        },
+        {
+          "name": "sfdt_soql_query",
+          "mutating": false
+        }
+      ],
+      "source": "src/commands/soql.js"
+    },
+    {
+      "id": "record",
+      "path": [
+        "record"
+      ],
+      "description": "Read, edit, or clone a single Salesforce record (shared editability model with the browser extension)",
+      "aliases": [],
+      "hidden": false,
+      "arguments": [],
+      "options": [],
+      "subcommands": [
+        {
+          "id": "record get",
+          "path": [
+            "record",
+            "get"
+          ],
+          "description": "Read a record and show which fields are editable, and why the rest are not",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "id",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--sobject <name>",
+              "name": "sobject",
+              "required": false,
+              "default": null,
+              "description": "Skip key-prefix resolution by naming the object"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "record edit",
+          "path": [
+            "record",
+            "edit"
+          ],
+          "description": "Update fields on a record (PATCH). Non-editable fields are refused locally, with the reason",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "id",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--sobject <name>",
+              "name": "sobject",
+              "required": false,
+              "default": null,
+              "description": "Skip key-prefix resolution by naming the object"
+            },
+            {
+              "flags": "--set <Field=Value>",
+              "name": "set",
+              "required": false,
+              "default": null,
+              "description": "Field to set; repeatable"
+            },
+            {
+              "flags": "--dry-run",
+              "name": "dryRun",
+              "required": false,
+              "default": null,
+              "description": "Print the exact request body without sending it"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "record clone",
+          "path": [
+            "record",
+            "clone"
+          ],
+          "description": "Create a copy of a record from its createable fields, with optional overrides",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "id",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--sobject <name>",
+              "name": "sobject",
+              "required": false,
+              "default": null,
+              "description": "Skip key-prefix resolution by naming the object"
+            },
+            {
+              "flags": "--set <Field=Value>",
+              "name": "set",
+              "required": false,
+              "default": null,
+              "description": "Override a field on the copy; repeatable"
+            },
+            {
+              "flags": "--dry-run",
+              "name": "dryRun",
+              "required": false,
+              "default": null,
+              "description": "Print the exact request body without sending it"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        }
+      ],
+      "mutating": true,
+      "requiresProject": true,
+      "requiresOrg": true,
+      "supportsJson": true,
+      "docsCategory": "org-health",
+      "surfaces": {
+        "cli": true,
+        "sfPlugin": true,
+        "gui": false,
+        "vscode": true,
+        "chrome": true
+      },
+      "mcpTools": [
+        {
+          "name": "sfdt_record_get",
+          "mutating": false
+        },
+        {
+          "name": "sfdt_record_edit",
+          "mutating": true
+        },
+        {
+          "name": "sfdt_record_clone",
+          "mutating": true
+        }
+      ],
+      "source": "src/commands/record.js"
+    },
+    {
+      "id": "field",
+      "path": [
+        "field"
+      ],
+      "description": "Analyze how a field is used across an org",
+      "aliases": [],
+      "hidden": false,
+      "arguments": [],
+      "options": [],
+      "subcommands": [
+        {
+          "id": "field impact",
+          "path": [
+            "field",
+            "impact"
+          ],
+          "description": "Show what writes a field — flows, workflow field updates, and Apex",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "Object.Field",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--links",
+              "name": "links",
+              "required": false,
+              "default": null,
+              "description": "Resolve the org instance URL so results carry Setup deep links (one extra call)"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "field usage",
+          "path": [
+            "field",
+            "usage"
+          ],
+          "description": "Sweep every field on an object for references, and optionally for data",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "Object",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--offline",
+              "name": "offline",
+              "required": false,
+              "default": null,
+              "description": "Scan the repository instead of an org — no org needed, CI-friendly"
+            },
+            {
+              "flags": "--population",
+              "name": "population",
+              "required": false,
+              "default": null,
+              "description": "Count non-null values per unreferenced field (one query each)"
+            },
+            {
+              "flags": "--fail-on-unreferenced",
+              "name": "failOnUnreferenced",
+              "required": false,
+              "default": null,
+              "description": "Exit 1 when any field is unreferenced (a CI gate)"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        }
+      ],
+      "mutating": false,
+      "requiresProject": true,
+      "requiresOrg": true,
+      "supportsJson": true,
+      "docsCategory": "metadata",
+      "surfaces": {
+        "cli": true,
+        "sfPlugin": true,
+        "gui": false,
+        "vscode": true,
+        "chrome": true
+      },
+      "mcpTools": [
+        {
+          "name": "sfdt_field_impact",
+          "mutating": false
+        },
+        {
+          "name": "sfdt_field_usage",
+          "mutating": false
+        }
+      ],
+      "source": "src/commands/field.js"
+    },
+    {
+      "id": "events",
+      "path": [
+        "events"
+      ],
+      "description": "Platform Events and Change Data Capture: list, tail, publish",
+      "aliases": [],
+      "hidden": false,
+      "arguments": [],
+      "options": [],
+      "subcommands": [
+        {
+          "id": "events list",
+          "path": [
+            "events",
+            "list"
+          ],
+          "description": "List every subscribable channel in the org",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "events tail",
+          "path": [
+            "events",
+            "tail"
+          ],
+          "description": "Subscribe to a channel and print events as they arrive",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "channel",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--replay <id>",
+              "name": "replay",
+              "required": false,
+              "default": null,
+              "description": "\"new\" (default), \"all\" for the retention window, or a replay id"
+            },
+            {
+              "flags": "--timeout <seconds>",
+              "name": "timeout",
+              "required": false,
+              "default": "60",
+              "description": "Stop after this long (default 60)"
+            },
+            {
+              "flags": "--max <n>",
+              "name": "max",
+              "required": false,
+              "default": "0",
+              "description": "Stop after this many events"
+            },
+            {
+              "flags": "--expect <Field=Value>",
+              "name": "expect",
+              "required": false,
+              "default": null,
+              "description": "Stop on the first matching event; exit 1 if none arrives"
+            },
+            {
+              "flags": "--out <file>",
+              "name": "out",
+              "required": false,
+              "default": null,
+              "description": "Append each event to a file as NDJSON"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit one envelope at the end instead of streaming"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "events publish",
+          "path": [
+            "events",
+            "publish"
+          ],
+          "description": "Publish one platform event",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "Event__e",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--field <Name=Value>",
+              "name": "field",
+              "required": false,
+              "default": null,
+              "description": "Repeatable. Splits on the first = only"
+            },
+            {
+              "flags": "--dry-run",
+              "name": "dryRun",
+              "required": false,
+              "default": null,
+              "description": "Print the exact body without sending it"
+            },
+            {
+              "flags": "--yes",
+              "name": "yes",
+              "required": false,
+              "default": null,
+              "description": "Skip the confirmation prompt"
+            },
+            {
+              "flags": "--production",
+              "name": "production",
+              "required": false,
+              "default": null,
+              "description": "Acknowledge that the target org is production"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        }
+      ],
+      "mutating": true,
+      "requiresProject": true,
+      "requiresOrg": true,
+      "supportsJson": true,
+      "docsCategory": "org-health",
+      "surfaces": {
+        "cli": true,
+        "sfPlugin": true,
+        "gui": false,
+        "vscode": true,
+        "chrome": true
+      },
+      "mcpTools": [
+        {
+          "name": "sfdt_events_list",
+          "mutating": false
+        },
+        {
+          "name": "sfdt_events_tail",
+          "mutating": false
+        },
+        {
+          "name": "sfdt_events_publish",
+          "mutating": true
+        }
+      ],
+      "source": "src/commands/events.js"
+    },
+    {
+      "id": "packages",
+      "path": [
+        "packages"
+      ],
+      "description": "Installed package inventory, annotations, and cross-org version drift",
+      "aliases": [],
+      "hidden": false,
+      "arguments": [],
+      "options": [],
+      "subcommands": [
+        {
+          "id": "packages list",
+          "path": [
+            "packages",
+            "list"
+          ],
+          "description": "List installed packages with their versions and any recorded notes",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "packages compare",
+          "path": [
+            "packages",
+            "compare"
+          ],
+          "description": "Compare installed package versions between two orgs",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [],
+          "options": [
+            {
+              "flags": "--source <alias>",
+              "name": "source",
+              "required": false,
+              "default": null,
+              "description": "Source org alias"
+            },
+            {
+              "flags": "--target <alias>",
+              "name": "target",
+              "required": false,
+              "default": null,
+              "description": "Target org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--fail-on-drift",
+              "name": "failOnDrift",
+              "required": false,
+              "default": null,
+              "description": "Exit 1 when any package differs"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "packages note",
+          "path": [
+            "packages",
+            "note"
+          ],
+          "description": "Record the vendor URL and latest known version for a package (writes .sfdt/packages.json)",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "namespace",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--url <url>",
+              "name": "url",
+              "required": false,
+              "default": null,
+              "description": "Vendor listing or release-notes URL"
+            },
+            {
+              "flags": "--latest <version>",
+              "name": "latest",
+              "required": false,
+              "default": null,
+              "description": "The version you have confirmed is current, e.g. 3.10.0"
+            },
+            {
+              "flags": "--owner <name>",
+              "name": "owner",
+              "required": false,
+              "default": null,
+              "description": "Who owns this vendor relationship internally"
+            },
+            {
+              "flags": "--notes <text>",
+              "name": "notes",
+              "required": false,
+              "default": null,
+              "description": "Free-text note"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        }
+      ],
+      "mutating": true,
+      "requiresProject": true,
+      "requiresOrg": true,
+      "supportsJson": true,
+      "docsCategory": "org-health",
+      "surfaces": {
+        "cli": true,
+        "sfPlugin": true,
+        "gui": true,
+        "vscode": true,
+        "chrome": false
+      },
+      "mcpTools": [
+        {
+          "name": "sfdt_packages_list",
+          "mutating": false
+        },
+        {
+          "name": "sfdt_packages_compare",
+          "mutating": false
+        },
+        {
+          "name": "sfdt_packages_note",
+          "mutating": true
+        }
+      ],
+      "source": "src/commands/packages.js"
+    },
+    {
+      "id": "permissions",
+      "path": [
+        "permissions"
+      ],
+      "description": "Object and field access granted by profiles and permission sets",
+      "aliases": [],
+      "hidden": false,
+      "arguments": [],
+      "options": [],
+      "subcommands": [
+        {
+          "id": "permissions matrix",
+          "path": [
+            "permissions",
+            "matrix"
+          ],
+          "description": "Show what each profile and permission set grants on an object",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "Object",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--user <username>",
+              "name": "user",
+              "required": false,
+              "default": null,
+              "description": "Narrow to one user: their profile, permission sets and groups"
+            },
+            {
+              "flags": "--offline",
+              "name": "offline",
+              "required": false,
+              "default": null,
+              "description": "Read profiles and permission sets from the repository instead of an org"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "permissions drift",
+          "path": [
+            "permissions",
+            "drift"
+          ],
+          "description": "Compare what the org grants against what this repository declares",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "Object",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--fail-on-drift",
+              "name": "failOnDrift",
+              "required": false,
+              "default": null,
+              "description": "Exit 1 when any field-level permission differs"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "permissions grant",
+          "path": [
+            "permissions",
+            "grant"
+          ],
+          "description": "Grant field access for a permission set",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "Object.Field",
+              "required": true,
+              "variadic": true,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--parent <label>",
+              "name": "parent",
+              "required": true,
+              "default": null,
+              "description": "Permission set label (profiles are not writable this way)"
+            },
+            {
+              "flags": "--level <level>",
+              "name": "level",
+              "required": false,
+              "default": "read",
+              "description": "read or edit (grant only)"
+            },
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--dry-run",
+              "name": "dryRun",
+              "required": false,
+              "default": null,
+              "description": "Show exactly what would change, and change nothing"
+            },
+            {
+              "flags": "--yes",
+              "name": "yes",
+              "required": false,
+              "default": null,
+              "description": "Skip the confirmation prompt"
+            },
+            {
+              "flags": "--production",
+              "name": "production",
+              "required": false,
+              "default": null,
+              "description": "Acknowledge that the target org is production"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "permissions revoke",
+          "path": [
+            "permissions",
+            "revoke"
+          ],
+          "description": "Remove field access for a permission set",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "Object.Field",
+              "required": true,
+              "variadic": true,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--parent <label>",
+              "name": "parent",
+              "required": true,
+              "default": null,
+              "description": "Permission set label (profiles are not writable this way)"
+            },
+            {
+              "flags": "--level <level>",
+              "name": "level",
+              "required": false,
+              "default": "none",
+              "description": "read or edit (grant only)"
+            },
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--dry-run",
+              "name": "dryRun",
+              "required": false,
+              "default": null,
+              "description": "Show exactly what would change, and change nothing"
+            },
+            {
+              "flags": "--yes",
+              "name": "yes",
+              "required": false,
+              "default": null,
+              "description": "Skip the confirmation prompt"
+            },
+            {
+              "flags": "--production",
+              "name": "production",
+              "required": false,
+              "default": null,
+              "description": "Acknowledge that the target org is production"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "permissions fix",
+          "path": [
+            "permissions",
+            "fix"
+          ],
+          "description": "Apply the grants source declares but the org is missing (the bulk fix)",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "Object",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--dry-run",
+              "name": "dryRun",
+              "required": false,
+              "default": null,
+              "description": "Show exactly what would change, and change nothing"
+            },
+            {
+              "flags": "--yes",
+              "name": "yes",
+              "required": false,
+              "default": null,
+              "description": "Skip the confirmation prompt"
+            },
+            {
+              "flags": "--production",
+              "name": "production",
+              "required": false,
+              "default": null,
+              "description": "Acknowledge that the target org is production"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        }
+      ],
+      "mutating": true,
+      "requiresProject": true,
+      "requiresOrg": true,
+      "supportsJson": true,
+      "docsCategory": "org-health",
+      "surfaces": {
+        "cli": true,
+        "sfPlugin": true,
+        "gui": false,
+        "vscode": true,
+        "chrome": false
+      },
+      "mcpTools": [
+        {
+          "name": "sfdt_permissions_matrix",
+          "mutating": false
+        },
+        {
+          "name": "sfdt_permissions_drift",
+          "mutating": false
+        },
+        {
+          "name": "sfdt_permissions_grant",
+          "mutating": true
+        },
+        {
+          "name": "sfdt_permissions_fix",
+          "mutating": true
+        }
+      ],
+      "source": "src/commands/permissions.js"
+    },
+    {
+      "id": "automation",
+      "path": [
+        "automation"
+      ],
+      "description": "Validation rules, flows, workflow rules, triggers and duplicate rules — state and toggles",
+      "aliases": [],
+      "hidden": false,
+      "arguments": [],
+      "options": [],
+      "subcommands": [
+        {
+          "id": "automation list",
+          "path": [
+            "automation",
+            "list"
+          ],
+          "description": "Show every automation component and whether it is on",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--type <id>",
+              "name": "type",
+              "required": false,
+              "default": null,
+              "description": "Restrict to one type: flow, validation-rule, duplicate-rule, workflow-rule, apex-trigger"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "automation enable",
+          "path": [
+            "automation",
+            "enable"
+          ],
+          "description": "Turn one automation component on",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "type",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            },
+            {
+              "name": "name",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--dry-run",
+              "name": "dryRun",
+              "required": false,
+              "default": null,
+              "description": "Show exactly what would be written, and write nothing"
+            },
+            {
+              "flags": "--yes",
+              "name": "yes",
+              "required": false,
+              "default": null,
+              "description": "Skip the confirmation prompt"
+            },
+            {
+              "flags": "--production",
+              "name": "production",
+              "required": false,
+              "default": null,
+              "description": "Acknowledge that the target org is production"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "automation disable",
+          "path": [
+            "automation",
+            "disable"
+          ],
+          "description": "Turn one automation component off",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "type",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            },
+            {
+              "name": "name",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--org <alias>",
+              "name": "org",
+              "required": false,
+              "default": null,
+              "description": "Org alias (defaults to config.defaultOrg)"
+            },
+            {
+              "flags": "--dry-run",
+              "name": "dryRun",
+              "required": false,
+              "default": null,
+              "description": "Show exactly what would be written, and write nothing"
+            },
+            {
+              "flags": "--yes",
+              "name": "yes",
+              "required": false,
+              "default": null,
+              "description": "Skip the confirmation prompt"
+            },
+            {
+              "flags": "--production",
+              "name": "production",
+              "required": false,
+              "default": null,
+              "description": "Acknowledge that the target org is production"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        }
+      ],
+      "mutating": true,
+      "requiresProject": true,
+      "requiresOrg": true,
+      "supportsJson": true,
+      "docsCategory": "org-health",
+      "surfaces": {
+        "cli": true,
+        "sfPlugin": true,
+        "gui": false,
+        "vscode": true,
+        "chrome": false
+      },
+      "mcpTools": [
+        {
+          "name": "sfdt_automation_list",
+          "mutating": false
+        },
+        {
+          "name": "sfdt_automation_set",
+          "mutating": true
+        }
+      ],
+      "source": "src/commands/automation.js"
+    },
+    {
+      "id": "ledger",
+      "path": [
+        "ledger"
+      ],
+      "description": "The append-only record of org changes made by sfdt, and how to reverse them",
+      "aliases": [],
+      "hidden": false,
+      "arguments": [],
+      "options": [],
+      "subcommands": [
+        {
+          "id": "ledger list",
+          "path": [
+            "ledger",
+            "list"
+          ],
+          "description": "List recorded org changes, newest first",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [],
+          "options": [
+            {
+              "flags": "--limit <n>",
+              "name": "limit",
+              "required": false,
+              "default": "50",
+              "description": "How many to show"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "ledger show",
+          "path": [
+            "ledger",
+            "show"
+          ],
+          "description": "Show one change in full, including the state that preceded it",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "id",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "ledger verify",
+          "path": [
+            "ledger",
+            "verify"
+          ],
+          "description": "Check the hash chain for tampering",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [],
+          "options": [
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "id": "ledger undo",
+          "path": [
+            "ledger",
+            "undo"
+          ],
+          "description": "Reverse a recorded change, restoring the state it replaced",
+          "aliases": [],
+          "hidden": false,
+          "arguments": [
+            {
+              "name": "id",
+              "required": true,
+              "variadic": false,
+              "description": ""
+            }
+          ],
+          "options": [
+            {
+              "flags": "--yes",
+              "name": "yes",
+              "required": false,
+              "default": null,
+              "description": "Skip the confirmation prompt"
+            },
+            {
+              "flags": "--production",
+              "name": "production",
+              "required": false,
+              "default": null,
+              "description": "Acknowledge that the target org is production"
+            },
+            {
+              "flags": "--json",
+              "name": "json",
+              "required": false,
+              "default": null,
+              "description": "Emit structured JSON to stdout"
+            }
+          ],
+          "subcommands": []
+        }
+      ],
+      "mutating": true,
+      "requiresProject": true,
+      "requiresOrg": false,
+      "supportsJson": true,
+      "docsCategory": "config-utils",
+      "surfaces": {
+        "cli": true,
+        "sfPlugin": true,
+        "gui": false,
+        "vscode": true,
+        "chrome": false
+      },
+      "mcpTools": [
+        {
+          "name": "sfdt_ledger_list",
+          "mutating": false
+        },
+        {
+          "name": "sfdt_ledger_undo",
+          "mutating": true
+        }
+      ],
+      "source": "src/commands/ledger.js"
     },
     {
       "id": "version",

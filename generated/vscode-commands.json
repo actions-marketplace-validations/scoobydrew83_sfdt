@@ -136,6 +136,11 @@
       "icon": "$(list-tree)"
     },
     {
+      "command": "sfdt.manifestBuilder",
+      "title": "SFDT: Open Manifest Builder",
+      "icon": "$(checklist)"
+    },
+    {
       "command": "sfdt.changelog",
       "title": "SFDT: Generate Changelog",
       "icon": "$(history)"
@@ -358,7 +363,7 @@
     {
       "id": "audit-api-versions",
       "label": "API Versions",
-      "detail": "Deprecated API versions + org ceiling (Apex, triggers, Flows)",
+      "detail": "Deprecated API versions + org ceiling (Apex, triggers, Flows, LWC, Aura)",
       "args": [
         "audit",
         "api-versions"
@@ -560,7 +565,7 @@
     {
       "id": "notify",
       "label": "Send Notification (event)",
-      "detail": "Send a lifecycle event to configured channels: deploy-success | deploy-failure | test-failure | release-created | snapshot",
+      "detail": "Send a lifecycle event to configured channels: deploy-success | deploy-failure | test-failure | release-created | harness-escalation | snapshot",
       "args": [
         "notify"
       ],
@@ -651,11 +656,147 @@
       "group": null
     },
     {
+      "id": "apex-trace-start",
+      "label": "Trace: Start",
+      "detail": "Start a USER_DEBUG trace flag for the authenticated user",
+      "args": [
+        "apex",
+        "trace",
+        "start"
+      ],
+      "group": null
+    },
+    {
+      "id": "apex-trace-list",
+      "label": "Trace: List",
+      "detail": "List trace flags in the org (read-only)",
+      "args": [
+        "apex",
+        "trace",
+        "list"
+      ],
+      "group": null
+    },
+    {
+      "id": "apex-trace-stop",
+      "label": "Trace: Stop",
+      "detail": "Delete the authenticated user's USER_DEBUG trace flags",
+      "args": [
+        "apex",
+        "trace",
+        "stop"
+      ],
+      "group": null
+    },
+    {
+      "id": "apex-logs-list",
+      "label": "Logs: List",
+      "detail": "List recent Apex debug logs",
+      "args": [
+        "apex",
+        "logs",
+        "list"
+      ],
+      "group": null
+    },
+    {
+      "id": "apex-logs-get",
+      "label": "Logs: Get",
+      "detail": "Retrieve one debug log body — append the log Id",
+      "args": [
+        "apex",
+        "logs",
+        "get"
+      ],
+      "group": null
+    },
+    {
+      "id": "apex-logs-watch",
+      "label": "Logs: Watch",
+      "detail": "Tail new debug logs (bounded, 5-minute default window)",
+      "args": [
+        "apex",
+        "logs",
+        "watch"
+      ],
+      "group": null
+    },
+    {
+      "id": "apex-run",
+      "label": "Run Anonymous Apex",
+      "detail": "Execute an Apex script file in the org — append --file <path>",
+      "args": [
+        "apex",
+        "run"
+      ],
+      "group": null
+    },
+    {
       "id": "dependencies",
       "label": "Dependencies",
       "detail": "Show metadata dependencies for a component",
       "args": [
         "dependencies"
+      ],
+      "group": null
+    },
+    {
+      "id": "soql-search",
+      "label": "Search Schema",
+      "detail": "Find sObjects by name — append a search term",
+      "args": [
+        "soql",
+        "search"
+      ],
+      "group": null
+    },
+    {
+      "id": "soql-describe",
+      "label": "Describe sObject",
+      "detail": "Fields, picklists, and child relationships — append an sObject API name",
+      "args": [
+        "soql",
+        "describe"
+      ],
+      "group": null
+    },
+    {
+      "id": "soql-relationships",
+      "label": "Relationships",
+      "detail": "Parent lookups and child relationships — append an sObject API name",
+      "args": [
+        "soql",
+        "relationships"
+      ],
+      "group": null
+    },
+    {
+      "id": "soql-validate",
+      "label": "Validate Query",
+      "detail": "Validate SOQL without executing it — append the quoted query",
+      "args": [
+        "soql",
+        "validate"
+      ],
+      "group": null
+    },
+    {
+      "id": "soql-plan",
+      "label": "Query Plan",
+      "detail": "Fetch org query plans (never executes) — append the quoted query",
+      "args": [
+        "soql",
+        "plan"
+      ],
+      "group": null
+    },
+    {
+      "id": "soql-query",
+      "label": "Run Query (bounded)",
+      "detail": "Execute SOQL with the configured row bound — append the quoted query",
+      "args": [
+        "soql",
+        "query"
       ],
       "group": null
     },
@@ -737,6 +878,137 @@
       "group": null
     },
     {
+      "id": "permissions-matrix",
+      "label": "Matrix",
+      "detail": "What each profile and permission set grants",
+      "args": [
+        "permissions",
+        "matrix"
+      ],
+      "group": null
+    },
+    {
+      "id": "permissions-drift",
+      "label": "Drift vs Source",
+      "detail": "Compare org grants against the repository",
+      "args": [
+        "permissions",
+        "drift"
+      ],
+      "group": null
+    },
+    {
+      "id": "packages-list",
+      "label": "List",
+      "detail": "Installed packages with versions and notes",
+      "args": [
+        "packages",
+        "list"
+      ],
+      "group": null
+    },
+    {
+      "id": "packages-compare",
+      "label": "Compare Orgs",
+      "detail": "Version drift between two orgs",
+      "args": [
+        "packages",
+        "compare"
+      ],
+      "group": null
+    },
+    {
+      "id": "events-list",
+      "label": "List Channels",
+      "detail": "Every subscribable channel in the org",
+      "args": [
+        "events",
+        "list"
+      ],
+      "group": null
+    },
+    {
+      "id": "events-tail",
+      "label": "Tail",
+      "detail": "Subscribe and print events as they arrive",
+      "args": [
+        "events",
+        "tail"
+      ],
+      "group": null
+    },
+    {
+      "id": "events-publish",
+      "label": "Publish",
+      "detail": "Publish one platform event",
+      "args": [
+        "events",
+        "publish"
+      ],
+      "group": null
+    },
+    {
+      "id": "field-impact",
+      "label": "Impact",
+      "detail": "Show what writes a field (flows, field updates, Apex)",
+      "args": [
+        "field",
+        "impact"
+      ],
+      "group": null
+    },
+    {
+      "id": "field-usage",
+      "label": "Usage Sweep",
+      "detail": "Find unreferenced fields on an object",
+      "args": [
+        "field",
+        "usage"
+      ],
+      "group": null
+    },
+    {
+      "id": "field-usage-offline",
+      "label": "Usage Sweep (repo)",
+      "detail": "Find unreferenced fields from source, no org needed",
+      "args": [
+        "field",
+        "usage",
+        "--offline"
+      ],
+      "group": null
+    },
+    {
+      "id": "record-get",
+      "label": "Get",
+      "detail": "Read a record and show what is editable",
+      "args": [
+        "record",
+        "get"
+      ],
+      "group": null
+    },
+    {
+      "id": "record-edit",
+      "label": "Edit",
+      "detail": "Update fields on a record",
+      "args": [
+        "record",
+        "edit"
+      ],
+      "group": null
+    },
+    {
+      "id": "record-clone",
+      "label": "Clone",
+      "detail": "Create a copy of a record",
+      "args": [
+        "record",
+        "clone"
+      ],
+      "group": null
+    },
+    {
       "id": "data-list",
       "label": "List",
       "detail": "List configured data sets",
@@ -763,6 +1035,16 @@
       "args": [
         "data",
         "import"
+      ],
+      "group": null
+    },
+    {
+      "id": "data-load",
+      "label": "Load (Bulk API)",
+      "detail": "Load a bulk data set into the org over Bulk API v2",
+      "args": [
+        "data",
+        "load"
       ],
       "group": null
     },

@@ -6,6 +6,7 @@ import {
 } from '../lib/salesforce-api.js';
 import { showToast } from '../ui/toast.js';
 import { presentView, type ViewHandle } from '../ui/present-view.js';
+import { renderSfError } from '../ui/panels.js';
 import {
   resolveQueryFor,
   referencesQuery,
@@ -14,6 +15,7 @@ import {
   METADATA_TYPES,
   type DependencyGroup,
 } from '@sfdt/flow-core';
+import { button, toolbar } from '../lib/ui-controls.js';
 
 // Resolution/grouping/query logic now lives in @sfdt/flow-core so the Chrome
 // explorer, the GUI Dependency page, and `sfdt dependencies` resolve and group
@@ -49,7 +51,7 @@ export function createDependencyExplorerFeature(
   function typeBadge(type: string): HTMLElement {
     const badge = doc.createElement('span');
     badge.style.cssText =
-      'display: inline-block; padding: 1px 7px; border-radius: 10px; background: #eef1f6; color: #54698d; font-size: 11px; font-weight: 600; white-space: nowrap;';
+      'display: inline-block; padding: 1px 7px; border-radius: 10px; background: var(--sfdt-color-surface-shade-5); color: var(--sfdt-color-text-weak); font-size: 11px; font-weight: 600; white-space: nowrap;';
     badge.textContent = type;
     return badge;
   }
@@ -61,13 +63,13 @@ export function createDependencyExplorerFeature(
     const count = groups.reduce((n, g) => n + g.names.length, 0);
     const heading = doc.createElement('div');
     heading.style.cssText =
-      'font-weight: 600; font-size: 13px; margin-bottom: 8px; border-bottom: 1px solid #d8dde6; padding-bottom: 4px;';
+      'font-weight: 600; font-size: 13px; margin-bottom: 8px; border-bottom: 1px solid var(--sfdt-color-border); padding-bottom: 4px;';
     heading.textContent = `${title} (${count})`;
     section.appendChild(heading);
 
     if (count === 0) {
       const empty = doc.createElement('div');
-      empty.style.cssText = 'padding: 6px 0; color: #80868d; font-size: 12px;';
+      empty.classList.add('sfdt-prose', 'sfdt-muted');
       empty.textContent = 'None.';
       section.appendChild(empty);
       return section;
@@ -76,8 +78,7 @@ export function createDependencyExplorerFeature(
     for (const group of groups) {
       for (const name of group.names) {
         const row = doc.createElement('div');
-        row.style.cssText =
-          'display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 12px;';
+        row.classList.add('sfdt-row', 'sfdt-snug', 'sfdt-prose');
         row.appendChild(typeBadge(group.type));
         const label = doc.createElement('span');
         label.style.cssText = 'word-break: break-all;';
@@ -107,7 +108,7 @@ export function createDependencyExplorerFeature(
       if (!id) {
         status.textContent = '';
         const msg = doc.createElement('div');
-        msg.style.cssText = 'padding: 12px; color: #80868d;';
+        msg.classList.add('sfdt-prose', 'sfdt-muted');
         msg.textContent = `No ${type} named "${name.trim()}" found in this org.`;
         results.appendChild(msg);
         return;
@@ -118,7 +119,7 @@ export function createDependencyExplorerFeature(
       if (type === 'CustomField' && resolved.records.length > 1) {
         const note = doc.createElement('div');
         note.style.cssText =
-          'padding: 8px 12px; margin-bottom: 6px; background: #fff8e5; border: 1px solid #f4d27a; border-radius: 4px; font-size: 12px; color: #6b5a1f;';
+          'padding: 8px 12px; margin-bottom: 6px; background: var(--sfdt-color-warning-bg); border: 1px solid var(--sfdt-color-warning-border); border-radius: 4px; font-size: 12px; color: var(--sfdt-color-warning-text-2);';
         note.textContent = `${resolved.records.length} fields share this name — showing dependencies for the first match (${id}).`;
         results.appendChild(note);
       }
@@ -135,7 +136,7 @@ export function createDependencyExplorerFeature(
 
       if (refs.records.length === 0 && refBy.records.length === 0) {
         const empty = doc.createElement('div');
-        empty.style.cssText = 'padding: 12px; color: #80868d;';
+        empty.classList.add('sfdt-prose', 'sfdt-muted');
         empty.textContent = 'No metadata dependencies recorded for this component.';
         results.appendChild(empty);
         return;
@@ -144,11 +145,7 @@ export function createDependencyExplorerFeature(
       results.appendChild(renderSection('References (this → others)', refGroups));
       results.appendChild(renderSection('Referenced by (others → this)', refByGroups));
     } catch (err) {
-      const errorPanel = doc.createElement('div');
-      errorPanel.style.cssText =
-        'border: 1px solid #c23934; background: #fef2f1; color: #c23934; padding: 8px 12px; border-radius: 4px; font-size: 13px;';
-      errorPanel.textContent = err instanceof Error ? err.message : String(err);
-      results.appendChild(errorPanel);
+      results.appendChild(renderSfError(err, { doc }));
       status.textContent = 'Failed';
     }
   }
@@ -157,23 +154,18 @@ export function createDependencyExplorerFeature(
     close();
 
     const body = doc.createElement('div');
-    body.style.cssText =
-      'padding: 16px; overflow-y: auto; flex: 1; display: flex; flex-direction: column;';
-
-    // Search row — name input + type picker + Find, plus a status span. Lives in
-    // the body since presentView's header is title + × only.
-    const searchRow = doc.createElement('div');
-    searchRow.style.cssText = 'display: flex; align-items: center; gap: 8px; flex-wrap: wrap;';
-
+    body.className = 'sfdt-view-body';
+    // The search row IS this view's toolbar — presentView's header is title + ×
+    // only, so the controls live at the top of the body as a real strip.
+    const searchRow = toolbar(doc);
+    searchRow.classList.add('sfdt-wrap');
     const nameInput = doc.createElement('input');
     nameInput.type = 'text';
     nameInput.placeholder = 'Component name';
-    nameInput.style.cssText =
-      'flex: 1; min-width: 180px; padding: 5px 8px; border: 1px solid #d8dde6; border-radius: 4px; font-size: 13px;';
-
+    nameInput.className = 'sfdt-field';
+    nameInput.classList.add('sfdt-search');
     const typeSelect = doc.createElement('select');
-    typeSelect.style.cssText =
-      'padding: 5px 8px; border: 1px solid #d8dde6; border-radius: 4px; font-size: 13px;';
+    typeSelect.className = 'sfdt-field sfdt-auto';
     for (const t of METADATA_TYPES) {
       const opt = doc.createElement('option');
       opt.value = t;
@@ -181,22 +173,23 @@ export function createDependencyExplorerFeature(
       typeSelect.appendChild(opt);
     }
 
-    const findBtn = doc.createElement('button');
-    findBtn.textContent = 'Find';
-    findBtn.style.cssText =
-      'padding: 5px 14px; border: 1px solid #0070d2; background: #0070d2; color: #fff; border-radius: 4px; cursor: pointer; font-size: 13px;';
+    const findBtn = button({ label: 'Find', iconName: 'search', variant: 'primary', small: true, doc });
 
     const status = doc.createElement('span');
-    status.style.cssText = 'color: #54698d; font-size: 12px; margin-left: 4px;';
+    status.style.cssText = 'color: var(--sfdt-color-text-weak); font-size: 12px; margin-left: 4px;';
 
     searchRow.append(nameInput, typeSelect, findBtn, status);
     body.appendChild(searchRow);
+    const main = doc.createElement('div');
+    main.className = 'sfdt-view-main';
+    body.appendChild(main);
 
     const results = doc.createElement('div');
-    body.appendChild(results);
+    main.appendChild(results);
 
     view = presentView({
-      title: '🔗 Dependency Explorer',
+      title: 'Dependency Explorer',
+      iconName: 'graph',
       body,
       doc,
       width: '720px',

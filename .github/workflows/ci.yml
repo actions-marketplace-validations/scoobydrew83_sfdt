@@ -11,6 +11,10 @@ on:
 
 jobs:
   test:
+    # develop is pushed to more than one remote, so a push-triggered run would
+    # grade the same commit twice. This repo owns push (develop/main); elsewhere
+    # the suite runs on pull_request only.
+    if: github.event_name != 'push' || github.repository == 'scoobydrew83/sfdt'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -20,13 +24,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
       - run: npm ci
       - name: Security audit
-        run: npm audit --audit-level=high
+        # Runtime deps only (--omit=dev): high-severity advisories in build tooling
+        # (e.g. wxt -> web-ext-run -> firefox-profile -> adm-zip, and wxt's esbuild)
+        # never ship in any published artifact and can't be forward-fixed while wxt is
+        # at its latest version. The weekly scheduled-audit.yml still reports dev
+        # advisories at moderate so they stay visible for when an upstream fix lands.
+        run: npm audit --audit-level=high --omit=dev
       - run: npm run lint
       - run: npm test
       - name: Surface contracts (catalog drift + license/node/auth consistency)
@@ -39,6 +48,8 @@ jobs:
         run: npm publish --dry-run --workspace=@sfdt/plugin
 
   gui-build:
+    # Same push/pull_request split as `test` above.
+    if: github.event_name != 'push' || github.repository == 'scoobydrew83/sfdt'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -48,7 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
@@ -147,7 +158,7 @@ jobs:
   publish-beta:
     needs: [test, gui-build]
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
+    if: github.repository == 'scoobydrew83/sfdt' && (github.ref == 'refs/heads/develop' && github.event_name == 'push')
     environment: beta
     permissions:
       contents: write
@@ -219,11 +230,14 @@ jobs:
   publish:
     needs: [test, gui-build]
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: github.repository == 'scoobydrew83/sfdt' && (github.ref == 'refs/heads/main' && github.event_name == 'push')
     environment: production
     permissions:
       contents: write
       id-token: write
+      # issues: write is for the skills-pack escalation step only — a job-level
+      # permissions block is restrictive, so without it GITHUB_TOKEN 403s.
+      issues: write
     outputs:
       changed: ${{ steps.version.outputs.changed }}
       version: ${{ steps.version.outputs.version }}
@@ -374,6 +388,7 @@ jobs:
           git commit -am "chore: bump formula to ${VERSION}"
           git push
       - name: Sync skills pack repo
+        id: skills_sync
         # Regenerates the standalone pack repo (scoobydrew83/sfdt-skills) that
         # backs `npx skills add scoobydrew83/sfdt-skills`. Same cross-repo
         # constraint as the tap bump above: the default GITHUB_TOKEN can't write
@@ -382,13 +397,18 @@ jobs:
         # continue-on-error for the same reason as the tap: a downstream
         # distribution sync must never fail an already-published release.
         # The export only wipes skills/ in the target, so that repo's README and
-        # LICENSE (which are hand-written, not generated) survive each sync.
+        # LICENSE (hand-written, not generated) survive each sync — except the
+        # README's "Synced from" footer, which the export bumps from package.json.
         if: steps.version.outputs.changed == 'true'
         continue-on-error: true
         env:
           SKILLS_PACK_TOKEN: ${{ secrets.SKILLS_PACK_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          # Default: not synced. The follow-up step turns a quiet miss into an
+          # issue — a skipped sync must be loud, or the mirror drifts (H-014,
+          # observed at 0.18.2→0.19.0: token-unset exit 0 looked like success).
+          echo "synced=false" >> "$GITHUB_OUTPUT"
           if [ -z "${SKILLS_PACK_TOKEN}" ]; then
             echo "SKILLS_PACK_TOKEN not set — skipping skills pack sync."
             echo "Sync manually with: sfdt skills export --target pack --out ../sfdt-skills"
@@ -397,18 +417,45 @@ jobs:
           git clone --depth 1 "https://x-access-token:${SKILLS_PACK_TOKEN}@github.com/scoobydrew83/sfdt-skills.git" skills-pack
           node bin/sfdt.js skills export --target pack --out skills-pack
           cd skills-pack
-          sed -i -E "s#(Synced from \`@sfdt/cli\` v)[0-9]+\.[0-9]+\.[0-9]+#\1${VERSION}#" README.md
+          # The export bumps the README "Synced from" footer from package.json —
+          # no out-of-band sed needed, so a manual sync stays in step too.
           # manifest.json carries a generatedAt timestamp that changes on every
           # export, so diff the real content instead — otherwise a self-healing
           # re-run of an already-published version pushes a timestamp-only commit.
           if git diff --quiet -- skills README.md; then
             echo "Skills pack already current at v${VERSION} — nothing to push."
+            echo "synced=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git commit -am "Sync skills from @sfdt/cli v${VERSION}"
           git push
+          echo "synced=true" >> "$GITHUB_OUTPUT"
+      - name: Escalate a missed skills pack sync
+        # The sync step is continue-on-error and skips quietly without the PAT —
+        # correct for a release job (distribution must never fail a published
+        # release), but the miss itself must surface. One idempotent issue per
+        # missed version; @claude answers issues in this repo, so the issue IS
+        # the escalation edge.
+        #
+        # continue-on-error for the same reason as the sync it reports on: this
+        # step only ever runs on an already-degraded release, and a failure to
+        # file the issue (403, API blip) must not turn that into a red run and
+        # block the downstream `docker` job.
+        if: steps.version.outputs.changed == 'true' && steps.skills_sync.outputs.synced != 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          TITLE="skills pack sync missed for v${VERSION}"
+          if gh issue list --state open --search "\"${TITLE}\" in:title" --json number --jq length | grep -qv '^0$'; then
+            echo "Escalation issue already open."
+            exit 0
+          fi
+          gh issue create --title "${TITLE}" \
+            --body "The release job for v${VERSION} did not sync scoobydrew83/sfdt-skills (SKILLS_PACK_TOKEN unset/expired, or the sync step failed — see this run's logs). The mirror drifts until this lands. Fix the token, then sync manually: \`sfdt skills export --target pack --out ../sfdt-skills\` and push. Harness check: H-014."
         # The Docker image builds via the `docker` job below, which calls the
         # reusable docker-publish.yml in this same run.
 

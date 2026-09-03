@@ -44,7 +44,7 @@ describe('extension/features/setup-tabs', () => {
     expect(document.querySelectorAll('.sfdt-custom-tab')).toHaveLength(0);
   });
 
-  it('injects the three base tabs when enabled', async () => {
+  it('injects the base tabs when enabled', async () => {
     await saveSettings(SettingsSchema.parse({ features: { setupTabs: true } }));
     const feature = createSetupTabsFeature({ waitTimeoutMs: 0 });
     await feature.init?.();
@@ -130,7 +130,7 @@ describe('extension/features/setup-tabs', () => {
     await feature.init?.();
     expect(document.querySelectorAll('.sfdt-custom-tab')).toHaveLength(3);
 
-    // Force-remove and call refresh — should restore the 3 tabs.
+    // Force-remove and call refresh — should restore the base tabs.
     document.querySelectorAll('.sfdt-custom-tab').forEach((t) => t.remove());
     await feature.refresh?.();
     expect(document.querySelectorAll('.sfdt-custom-tab')).toHaveLength(3);
