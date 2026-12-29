@@ -32,6 +32,7 @@ import { parallelRetrieve } from '../../src/lib/parallel-retrieve.js';
 import inquirer from 'inquirer';
 import { execa } from 'execa';
 import { registerPullCommand } from '../../src/commands/pull.js';
+import { sfArgvProblem } from '../helpers/sf-flags.js';
 
 const MOCK_CONFIG = {
   _projectRoot: '/project',
@@ -91,6 +92,12 @@ describe('pull smart delta (menu option: smart)', () => {
 });
 
 describe('pull --full', () => {
+  it('U015: hands the configured org to the batched retrieve', async () => {
+    await createProgram().parseAsync(['node', 'sfdt', 'pull', '--full']);
+    expect(fetchOrgInventory.mock.calls[0][0]).toBe('dev');
+    expect(parallelRetrieve.mock.calls[0][2]).toMatchObject({ targetOrg: 'dev', cwd: '/project' });
+  });
+
   it('bypasses menu, retrieves all components, updates cache', async () => {
     await createProgram().parseAsync(['node', 'sfdt', 'pull', '--full']);
     expect(inquirer.prompt).not.toHaveBeenCalled();
@@ -163,26 +170,38 @@ describe('pull --status when no cache exists', () => {
 });
 
 describe('pull menu option: preview', () => {
-  it('calls sf project retrieve preview', async () => {
+  it('U017: calls sf project retrieve preview with flags the installed CLI accepts', async () => {
     inquirer.prompt.mockResolvedValue({ action: 'preview' });
     await createProgram().parseAsync(['node', 'sfdt', 'pull']);
+    const [, args] = execa.mock.calls[0];
+    expect(sfArgvProblem(args)).toBeNull();
     expect(execa).toHaveBeenCalledWith(
       'sf',
-      ['project', 'retrieve', 'preview', '--source-dir', 'force-app/main/default', '--target-org', 'dev'],
+      ['project', 'retrieve', 'preview', '--target-org', 'dev'],
       { cwd: '/project', stdio: 'inherit' },
     );
   });
 });
 
-describe('pull menu option: conflict', () => {
-  it('calls sf project retrieve start --verbose', async () => {
-    inquirer.prompt.mockResolvedValue({ action: 'conflict' });
+describe('pull menu option: retrieve the package directories', () => {
+  it('U018: calls sf project retrieve start without --verbose, a flag it does not have', async () => {
+    inquirer.prompt.mockResolvedValue({ action: 'source-dirs' });
     await createProgram().parseAsync(['node', 'sfdt', 'pull']);
+    const [, args] = execa.mock.calls[0];
+    expect(sfArgvProblem(args)).toBeNull();
     expect(execa).toHaveBeenCalledWith(
       'sf',
-      ['project', 'retrieve', 'start', '--verbose', '--source-dir', 'force-app/main/default', '--target-org', 'dev'],
+      ['project', 'retrieve', 'start', '--source-dir', 'force-app/main/default', '--target-org', 'dev'],
       { cwd: '/project', stdio: 'inherit' },
     );
+  });
+
+  it('U018: the menu entry says what it runs instead of promising verbose output', async () => {
+    inquirer.prompt.mockResolvedValue({ action: 'source-dirs' });
+    await createProgram().parseAsync(['node', 'sfdt', 'pull']);
+    const { choices } = inquirer.prompt.mock.calls[0][0][0];
+    expect(choices.map((c) => c.name).join('\n')).not.toMatch(/verbose/i);
+    expect(choices.find((c) => c.value === 'source-dirs').name).toMatch(/package directories/i);
   });
 });
 
@@ -290,5 +309,20 @@ describe('smartPull when inventory fetch fails', () => {
     await createProgram().parseAsync(['node', 'sfdt', 'pull']);
     expect(parallelRetrieve).not.toHaveBeenCalled();
     expect(process.exitCode).toBe(1);
+  });
+});
+
+describe('pull keeps the cache of components it did not retrieve', () => {
+  it('U016: a delta pull upserts the retrieved rows and prunes only against the full org inventory', async () => {
+    const fresh = new Map([['ApexClass', new Map([['MyClass', '2026-04-10T00:00:00.000Z'], ['Other', '2026-04-01T00:00:00.000Z']])]]);
+    fetchOrgInventory.mockResolvedValue(fresh);
+    inquirer.prompt.mockResolvedValue({ action: 'smart' });
+
+    await createProgram().parseAsync(['node', 'sfdt', 'pull']);
+
+    expect(updateCache).toHaveBeenCalledTimes(1);
+    const [, retrieved, opts] = updateCache.mock.calls[0];
+    expect([...retrieved.get('ApexClass').keys()]).toEqual(['MyClass']);
+    expect(opts).toEqual({ fullInventory: fresh });
   });
 });

@@ -1,28 +1,19 @@
 ---
 name: sfdt-cli
 license: Apache-2.0
-description: "Guide for using AND contributing to the @sfdt/cli (Salesforce DevTools) CLI. Use when: (1) the user mentions sfdt commands, deployment, testing, Apex coverage, org drift, org health audits/monitoring, docs generation, or release manifests; (2) you see a .sfdt/ directory or sfdx-project.json and the user wants CLI-driven workflows; (3) the user says sfdt should/could support something, wants to add a command, extend config, or suggests sfdt can help with a task — this means implementing the feature in the CLI itself."
+description: "Explains how to use and extend the @sfdt/cli (Salesforce DevTools) command-line tool: its commands, config system, SFDT_ environment variables, and development workflow. Use when the user mentions sfdt or its commands, a .sfdt/ directory is present and the user wants sfdt-driven workflows (smart deploys, drift, monitoring, docs generation, release manifests), or the user wants sfdt to support something new — which means implementing it in the CLI. For general deploy, test, or audit guidance without sfdt, the sf-* skills own those jobs."
 triggers:
   - sfdt
   - ".sfdt/"
   - salesforce devtools
-  - deploy salesforce
   - org drift
-  - org audit
   - release manifest
+  - sfdt deploy
 ---
 
 # sfdt CLI — Salesforce DevTools
 
-`@sfdt/cli` is a Node.js CLI that wraps Salesforce DX workflows into opinionated, configurable commands. It handles deployment (including smart delta deploys), testing, quality analysis, release management, metadata pulls, rollback, drift detection, org health audits and monitoring, documentation generation, data seeding, scratch-org pooling, notifications, and AI-powered code review for any Salesforce DX project. It also ships a web dashboard (`sfdt ui`), an MCP server (`sfdt mcp`), a VS Code extension, and an `sf` CLI plugin (`sf sfdt <command>`).
-
-## When to use this skill
-
-- The user mentions `sfdt` or any of its commands
-- You see a `.sfdt/` directory in the project
-- The user wants to deploy, test, pull, review, or release Salesforce code
-- The user asks about Apex test coverage, org drift, or deployment validation
-- The project has `sfdx-project.json` and the user wants CLI-driven workflows
+`@sfdt/cli` is a Node.js CLI that wraps Salesforce DX workflows into opinionated, configurable commands. It handles deployment (including smart delta deploys), testing, quality analysis, release management, metadata pulls, redeploy of a previous manifest (`sfdt rollback`, which does not restore earlier content), drift detection, org health audits and monitoring, documentation generation, data seeding, scratch-org pooling, notifications, and AI-powered code review for any Salesforce DX project. It also ships a web dashboard (`sfdt ui`), an MCP server (`sfdt mcp`), a VS Code extension, and an `sf` CLI plugin (`sf sfdt <command>`).
 
 ## How sfdt works
 
@@ -32,7 +23,7 @@ sfdt is a **generic tool** — it contains no project-specific values. All confi
 User runs command → Load .sfdt/ config → Set SFDT_* env vars → Execute shell script
 ```
 
-**Prerequisites**: Node.js >= 18, Salesforce CLI (`sf`), and optionally an AI provider (see "AI features" below).
+**Prerequisites**: Node.js >= 22.19.0 (see `engines` in package.json), Salesforce CLI (`sf`), and optionally an AI provider (see "AI features" below).
 
 ## Commands quick reference
 
@@ -40,12 +31,12 @@ User runs command → Load .sfdt/ config → Set SFDT_* env vars → Execute she
 
 | Command | What it does |
 |---------|-------------|
-| `sfdt deploy [--managed] [--smart] [--source-dir <path>]` | Deploy to an org; `--smart` computes a git delta with smart test selection; `--source-dir` deploys a folder without a manifest |
+| `sfdt deploy [--smart] [--source-dir <path>]` | Deploy to an org; `--smart` computes a git delta with smart test selection; `--source-dir` deploys a folder without a manifest |
 | `sfdt preflight [--strict]` | Pre-deployment validation gates |
-| `sfdt rollback [--org <alias>] [--json]` | Roll back a deployment |
+| `sfdt rollback [--org <alias>] [--manifest <path>] [--confirm-org <alias>] [--json]` | Redeploy previous manifest (does not restore earlier content; production needs `--confirm-org` when non-interactive) |
 | `sfdt smoke [--org <alias>]` | Post-deploy smoke tests |
 | `sfdt manifest [--package <name\|all>] [--name <label>] [--destructive <path>]` | Generate scoped `package.xml` (and destructive manifest) from git diff |
-| `sfdt release [--package <name\|all>] [--name <label>]` | Release manifest + optional AI release notes |
+| `sfdt release [version] [--package <name\|all>] [--name <label>] [--yes] [--no-commit] [--no-tag] [--json]` | Release manifest + optional AI release notes. Without a terminal pass `--yes` (commit and tag) or `--no-commit` (files only) |
 | `sfdt changelog generate\|release\|check` | AI-generate entries, cut a version section, verify vs git |
 | `sfdt retrofit --source <a> --target <b> [--execute]` | Retrieve from source org → commit → smart-deploy to target |
 | `sfdt explain [file]` | AI analysis of a deployment error log |
@@ -54,9 +45,9 @@ User runs command → Load .sfdt/ config → Set SFDT_* env vars → Execute she
 
 | Command | What it does |
 |---------|-------------|
-| `sfdt test [--analyze] [--logic] [--class-names <list>]` | Run Apex tests (`--logic`: unified Apex + Flow tests) |
+| `sfdt test [--logic] [--class-names <list>]` | Run Apex tests (`--logic`: unified Apex + Flow tests) |
 | `sfdt coverage [--org <alias>] [--threshold <pct>]` | Org-wide + per-class coverage; non-zero exit below threshold |
-| `sfdt quality [--all] [--fix-plan] [--include-fixes]` | Code Analyzer + test quality; optional AI fix plan |
+| `sfdt quality [--all] [--fix-plan] [--include-fixes]` | Code Analyzer (`--all` is the same as the default); optional AI fix plan |
 | `sfdt review [--base <branch>]` | AI-powered code review of branch diff |
 | `sfdt agent-test` | Run an Agentforce agent test as a CI gate |
 
@@ -70,7 +61,7 @@ User runs command → Load .sfdt/ config → Set SFDT_* env vars → Execute she
 | `sfdt compare [--source <alias\|local>] [--target <alias>]` | Diff two orgs or local vs org; `--output` writes package.xml |
 | `sfdt scan [--org <alias>] [--format json\|table]` | Full metadata inventory from an org |
 | `sfdt dependencies <name> [--gaps]` | What a component references / is referenced by (Tooling API + source parsing) |
-| `sfdt flow scan\|conflicts [--org] [--json]` | Flow health analysis; record-triggered flow collision detection |
+| `sfdt flow scan\|map\|conflicts [--org] [--json]` | Flow health analysis (`scan --fail-on <severity>` / `--min-score <0-100>` gate CI); map of trigger order, next runs and Flow tests; record-triggered flows that share object, timing and event, flagged when their trigger order is not fully set or could not be read |
 | `sfdt history [--type <t>] [--limit <n>] [--json]` | Recent run history from the local index |
 | `sfdt versions [--org <alias>] [--local-only] [--advise] [--json]` | API-version audit: local meta files (Apex/Flow/LWC/Aura) + org distributions vs the org max; `--advise` adds registry-grounded AI upgrade advice (`--target <ver>`, `--type apex\|flow\|lwc`) |
 | `sfdt pull` | Pull metadata from default org |
@@ -79,15 +70,16 @@ User runs command → Load .sfdt/ config → Set SFDT_* env vars → Execute she
 
 | Command | What it does |
 |---------|-------------|
-| `sfdt init` | Initialize `.sfdt/` config (interactive prompts) |
+| `sfdt init [--org <alias>] [--yes] [--force] [--no-ai]` | Initialize `.sfdt/` config. Without a terminal pass `--org <alias>` or `--yes`; an existing config is kept unless `--force` |
 | `sfdt config get\|set <key> [value]` | Read/write config with dot notation |
 | `sfdt docs generate [--ai] [--roles [list]]` | Generate project docs (objects/Apex/flows/LWC) + ER diagram |
-| `sfdt data list\|export\|import\|delete <set>` | Named data sets over `sf data tree` for sandbox/scratch seeding |
+| `sfdt data list\|export\|import <set>` | Named data sets over `sf data export tree` and `sf data import tree` for sandbox/scratch seeding |
 | `sfdt scratch create\|delete\|list\|pool` | Scratch org lifecycle and pre-created org pooling |
 | `sfdt notify <event> [--message <msg>]` | Notifications (Slack, Teams, Google Chat, webhook, Loki, email) |
 | `sfdt pr comment [--type audit\|monitor]` | Post snapshots/results as PR comments (via `gh`) |
 | `sfdt pr-description` | Generate a PR description from deployment changes |
 | `sfdt ci init --provider <p> --type <t>` | Generate CI pipeline templates (GitHub/GitLab/Azure/Bitbucket) |
+| `sfdt ci describe --json` | Read the project's pipeline rules: target orgs, gates, CI auth, release settings |
 
 **Tooling & integrations**
 
@@ -95,8 +87,7 @@ User runs command → Load .sfdt/ config → Set SFDT_* env vars → Execute she
 |---------|-------------|
 | `sfdt ui` | Local web dashboard (port 7654) |
 | `sfdt mcp` | Manage the MCP server (for AI agents/IDEs) |
-| `sfdt skills export --target <t>` | Export these agent skills to Claude/Cursor/Codex/Windsurf or an `npx skills` pack |
-| `sfdt plugin` | Manage sfdt CLI plugins |
+| `sfdt skills export --target <t>` | Export these agent skills as per-skill folders (`agents`: `.agents/skills` + AGENTS.md; `claude`: `.claude/skills`) or an `npx skills` pack |
 | `sfdt extension` / `sfdt feature-flags` | Chrome extension bridge + kill-switches |
 | `sfdt doctor [--extension]` | Diagnose the local sfdt install |
 | `sfdt ai` / `sfdt completion` / `sfdt update` | AI utilities, shell completion, self-update |
@@ -136,7 +127,6 @@ sfdt init
 sfdt preflight              # Validate before deploy
 sfdt deploy                 # Deploy to default org
 sfdt smoke                  # Verify deployment
-sfdt test --analyze         # Run tests + analysis
 ```
 
 ### AI features require opt-in
@@ -154,7 +144,6 @@ Most commands use the `defaultOrg` from config. Commands that accept `--org <ali
 ### Deploy modes
 
 `sfdt deploy` uses `deployment-assistant.sh` by default (interactive). Two alternatives:
-- `--managed` uses `deploy-manager.sh` — validation gates and structured deployment flow
 - `--smart` runs a self-contained non-interactive delta deploy: computes changed metadata from the git diff, respects `package-no-overwrite.xml`, and picks the minimal safe test level (never downgrades tests in production). Combine with `--dry-run` for validate-only, `--pr-comment` to decorate the PR, or `--ai-fix` for AI-assisted error fixing. This is the mode CI pipelines use.
 
 ## Common tasks
@@ -163,7 +152,7 @@ Most commands use the `defaultOrg` from config. Commands that accept `--org <ali
 ```bash
 cd /path/to/salesforce-project
 npm install -g @sfdt/cli   # or: npx @sfdt/cli init
-sfdt init                   # Interactive setup
+sfdt init                   # Interactive setup (an agent or CI: sfdt init --org <alias>)
 ```
 
 ### "Deploy and verify"
@@ -177,7 +166,7 @@ sfdt test                   # Run Apex tests
 ### "Review my changes before merging"
 ```bash
 sfdt review --base main     # AI review of branch diff
-sfdt quality --all --fix-plan  # Full quality scan + AI fix plan
+sfdt quality --all --fix-plan  # Code Analyzer scan + AI fix plan
 ```
 
 ### "Cut a release"
@@ -246,3 +235,5 @@ npm test                   # vitest
 npm run lint               # ESLint
 npm run test:coverage      # coverage report
 ```
+
+**Next steps:** For guidance that doesn't depend on sfdt, use the matching `sf-*` skill (`sf-deploy`, `sf-test`, `sf-pmd-scan`, `sf-org-audit`). When extending the CLI itself, follow the repo's CLAUDE.md and `docs/golden-principles.md`. Skip if the user is done.

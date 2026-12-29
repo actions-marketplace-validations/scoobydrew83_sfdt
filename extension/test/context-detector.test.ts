@@ -15,8 +15,6 @@ function fakeWin(url: string): { location: { href: string } } {
 }
 
 function emptyDoc(): Document {
-  // Reuse the real happy-dom document with a cleared body so the Compare
-  // Versions DOM probes return null.
   document.body.replaceChildren();
   return document;
 }
@@ -59,9 +57,6 @@ describe('extension/lib/context-detector', () => {
     });
 
     it('detects Flow Details via the legacy table id alone', () => {
-      // The legacy VF inner frame is detected purely by the presence of a
-      // `table.list#view:lists:versions` element — the URL inside the iframe
-      // can be anything. Faithful to v2.0.2's `_isFlowDetails` semantics.
       const doc = emptyDoc();
       const table = doc.createElement('table');
       table.id = 'view:lists:versions';
@@ -113,10 +108,6 @@ describe('extension/lib/context-detector', () => {
           { id: 'flow-health-check', contexts: [CONTEXTS.FLOW_BUILDER] },
           { id: 'flow-deploy', contexts: [CONTEXTS.FLOW_BUILDER] },
           { id: 'comparison-exporter', contexts: [CONTEXTS.COMPARE_FLOWS] },
-          {
-            id: 'flow-trigger-explorer-enhancer',
-            contexts: [CONTEXTS.FLOW_TRIGGER_EXPLORER],
-          },
         ]),
       );
     });
@@ -184,7 +175,7 @@ describe('extension/lib/context-detector', () => {
     });
   });
 
-  describe('byte-for-byte parity with v2.0.2 routing', () => {
+  describe('byte-for-byte parity with the original upstream routing', () => {
     /**
      * This is the frozen snapshot of CONTEXT_TO_FEATURES as it existed before
      * the manifest migration. If a feature's contexts get refactored, this
@@ -210,7 +201,6 @@ describe('extension/lib/context-detector', () => {
       [CONTEXTS.COMPARE_FLOWS]: ['comparison-exporter'],
       [CONTEXTS.FLOW_TRIGGER_EXPLORER]: [
         'setup-tabs',
-        'flow-trigger-explorer-enhancer',
         'trigger-conflicts',
       ],
       [CONTEXTS.SETUP_OTHER]: [
@@ -240,9 +230,6 @@ describe('extension/lib/context-detector', () => {
         await import('../features/api-name-generator.js').then((m) => m.createApiNameGeneratorFeature),
         await import('../features/flow-health-check.js').then((m) => m.createFlowHealthCheckFeature),
         await import('../features/comparison-exporter.js').then((m) => m.createComparisonExporterFeature),
-        await import('../features/flow-trigger-explorer-enhancer.js').then(
-          (m) => m.createFlowTriggerExplorerEnhancerFeature,
-        ),
         await import('../features/trigger-conflicts.js').then((m) => m.createTriggerConflictsFeature),
         await import('../features/subflow-graph.js').then((m) => m.createSubflowGraphFeature),
         await import('../features/flow-deploy.js').then((m) => m.createFlowDeployFeature),

@@ -11,28 +11,6 @@ vi.mock('../../src/lib/ai.js', () => ({
   }),
 }));
 
-const mockDisconnect = vi.fn().mockResolvedValue(undefined);
-const mockGetDevOpsCenterContext = vi.fn().mockResolvedValue({
-  pipeline: { stages: [] },
-  workItems: { items: [] },
-});
-
-class MockSalesforceMcpClient {
-  constructor(config) {
-    this.config = config;
-  }
-  async getDevOpsCenterContext() {
-    return mockGetDevOpsCenterContext();
-  }
-  async disconnect() {
-    return mockDisconnect();
-  }
-}
-
-vi.mock('../../src/lib/mcp-client.js', () => ({
-  SalesforceMcpClient: MockSalesforceMcpClient,
-}));
-
 vi.mock('fs-extra', () => ({
   default: {
     existsSync: vi.fn().mockReturnValue(false),
@@ -83,14 +61,13 @@ describe('GUI Server Startup & MCP integration', () => {
     const port = server.address().port;
     expect(port).toBeGreaterThan(0);
 
-    // Call cleanup route directly
     await new Promise((resolve) => {
       server.close(resolve);
     });
   });
 
   it('serves fallback HTML when GUI dist/ index.html does not exist', async () => {
-    fs.existsSync.mockReturnValueOnce(false); // gui/dist path check
+    fs.existsSync.mockReturnValueOnce(false);
     const app = createGuiApp(MOCK_CONFIG, VERSION, PORT);
 
     const res = await request(app).get('/');
@@ -99,10 +76,9 @@ describe('GUI Server Startup & MCP integration', () => {
     expect(res.text).toContain('Build Required');
   });
 
-  it('triggers mcpClient connection and cleanup on AI chat endpoint', async () => {
+  it('answers the AI chat endpoint without any DevOps Center context', async () => {
     const app = createGuiApp(MOCK_CONFIG, VERSION, PORT);
 
-    // Send a mock request to /api/ai/chat to trigger mcpClient setup
     const res = await request(app)
       .post('/api/ai/chat')
       .send({
@@ -110,13 +86,9 @@ describe('GUI Server Startup & MCP integration', () => {
       });
 
     expect(res.status).toBe(200);
-    
-    expect(mockGetDevOpsCenterContext).toHaveBeenCalled();
+    expect(res.text).not.toContain('DEVOPS CENTER');
 
-    // Call app.cleanup to verify disconnect is triggered
-    await app.cleanup();
-    
-    expect(mockDisconnect).toHaveBeenCalled();
+    await expect(app.cleanup()).resolves.toBeUndefined();
   });
 
   it('handles errors gracefully in /api/ai/available', async () => {

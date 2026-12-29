@@ -12,6 +12,9 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     target: 'es2020',
+    // GUARD(test: test/repo-tools-guards.test.js::the dashboard bundle ships the licenses of what it bundles): the licenses of bundled packages must ship with the copy
+    // copy. Vite collects every bundled package's license into this file, which
+    license: { fileName: 'THIRD_PARTY_LICENSES.md' },
     rollupOptions: {
       input: resolve(__dirname, 'index.html'),
     },

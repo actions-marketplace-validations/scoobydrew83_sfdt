@@ -36,15 +36,28 @@ version-bump commit on the right branch and let CI do the rest.
 
 ### Stable release (push to `main`)
 
-Triggers when `package.json#version` changed — or when the version isn't yet npm's `latest`,
-so a previously failed publish **self-heals** on the next push to `main`. The `publish` job, in order:
+Runs whenever `package.json#version` has no **published** (non-draft) GitHub Release
+`vX.Y.Z` yet. The release is the job's last step, after all three npm publishes succeed, so
+its existence is the "done" signal. npm's `latest` isn't: right after a publish, npm can report
+the version as staged for several minutes (v0.27.1: 4–6 min), while `latest` still shows the
+old one. Until the release exists, every push to `main` re-runs the job, and every step is
+idempotent, so a previously failed publish **self-heals** on the next push to `main`. Publish
+runs are serialized (`concurrency: release-publish-main`, never cancelled). If GitHub delivers
+one merge as two pushes, as it did for v0.27.1, the second run queues, sees the published
+release, and skips the tag, npm and release steps. The downstream channels are checked
+separately on every push to `main`, because a run can be cancelled after the release
+exists. The job compares the GHCR image `:X.Y.Z`, the Homebrew formula (this version's tarball
+and a non-empty sha256) and the skills-pack README footer against the version. Whichever is
+missing re-runs (tap bump, skills sync, `docker` job), even when the release is already
+published. The `docker` job is serialized as well (`release-docker-main`). The `publish` job,
+in order:
 
-1. Tags `vX.Y.Z` and force-moves the floating major tag (`v0` today) so `uses: scoobydrew83/sfdt@v0` resolves to the newest stable. Betas never move it.
+1. Tags `vX.Y.Z` if the tag is missing. It leaves the tag alone if it already points at the release commit, and refuses (red run) to move a tag that a GitHub Release uses: deleting a release's tag turns the release into an untagged draft. Then it force-moves the floating major tag (`v0` today), only if it isn't already on that commit, so `uses: scoobydrew83/sfdt@v0` resolves to the newest stable. Betas never move it.
 2. Builds the GUI; pins npm 11.x (OIDC trusted publishing + `--provenance`; no token).
 3. Publishes **`@sfdt/flow-core` → `@sfdt/cli` → `@sfdt/plugin`**, in that order. Each step is idempotent — republishing an already-published version is tolerated, which is what makes the self-healing re-run safe.
-4. Creates the GitHub Release (`--generate-notes`).
-5. Bumps the Homebrew tap (`scoobydrew83/homebrew-sfdt`, `Formula/sfdt.rb` url + sha256). Needs the `HOMEBREW_TAP_TOKEN` fine-grained PAT and runs `continue-on-error` — a failure is a yellow step, not a red run. Check it; bump the tap manually if it skipped. The tap repo is the single source of truth for the formula.
-6. The downstream `docker` job calls the reusable `docker-publish.yml` via `workflow_call` in the **same run** (a `GITHUB_TOKEN`-created Release doesn't fire downstream workflows), pushing `ghcr.io/scoobydrew83/sfdt:X.Y.Z` + `:latest`. Re-publish a version on demand via `workflow_dispatch` with the version input.
+4. Creates the GitHub Release (`--generate-notes --verify-tag --latest`), or publishes an existing draft for the same tag on that tag. Then it checks the release is not a draft and fails the step if it is.
+5. Bumps the Homebrew tap (`scoobydrew83/homebrew-sfdt`, `Formula/sfdt.rb` url + sha256). Needs the `HOMEBREW_TAP_TOKEN` fine-grained PAT and runs `continue-on-error` — a failure is a yellow step, not a red run. It downloads the npm tarball with backoff (up to ~15 min), checks it against npm's `dist.integrity`, and refuses an empty download, so the empty-input sha256 `e3b0c442…` can't ship again (v0.27.1). Check it; bump the tap manually if it skipped. The tap repo is the single source of truth for the formula.
+6. The downstream `docker` job calls the reusable `docker-publish.yml` via `workflow_call` in the **same run** (a `GITHUB_TOKEN`-created Release doesn't fire downstream workflows), pushing `ghcr.io/scoobydrew83/sfdt:X.Y.Z` + `:latest`. It first waits up to ~15 min, with backoff, for `@sfdt/cli@X.Y.Z` and its dependencies to be installable from npm. Publishing a draft release by hand (not via `GITHUB_TOKEN`) fires `release: published`, and that also builds the image. Re-publish a version on demand via `workflow_dispatch` with the version input.
 7. Syncs the standalone skills pack repo (`scoobydrew83/sfdt-skills`, backs `npx skills add`) by running `sfdt skills export --target pack`, which regenerates `skills/` + `manifest.json` **and bumps the README "Synced from `@sfdt/cli` vX.Y.Z" footer from `package.json`** so it can't drift (harness H-014). Needs the `SKILLS_PACK_TOKEN` fine-grained PAT and runs `continue-on-error` — a downstream distribution sync must never fail a published release. To sync by hand, run `sfdt skills export --target pack --out ../sfdt-skills` (the footer bump is in the command, not the CI job).
 
 A prerelease version (`X.Y.Z-*`) on `main` **fails the job** by design — prereleases publish from `develop`.
@@ -64,7 +77,7 @@ The dist-tag is removed and the versions deprecated automatically when the PR cl
 ### Extension and VS Code (push to `main`)
 
 - `extension/package.json#version` changed → `extension.yml` tags `ext-vX.Y.Z`, attaches the zip to a GitHub Release, and uploads to the Chrome Web Store with `--auto-publish` (`CWS_*` secrets in the `extension-release` environment; validate them anytime with the manual `cws-verify` dispatch job — it uploads a **draft** only).
-- `vscode/package.json#version` changed → `vscode-release.yml` runs `vsce publish` (+ `ovsx publish` when `OVSX_PAT` is set), tags `vscode-vX.Y.Z`, attaches the `.vsix`. Needs `VSCE_PAT`.
+- `vscode/package.json#version` changed → `vscode-release.yml` runs `vsce publish` and `ovsx publish` (Open VSX, where VS Code forks such as Cursor, Windsurf and Agentforce Vibes IDE install from), tags `vscode-vX.Y.Z`, attaches the `.vsix`. Needs both `VSCE_PAT` and `OVSX_PAT`: the job checks them before publishing anything and fails when either is missing.
 
 ### Manual npm publish — RECOVERY ONLY
 
@@ -117,14 +130,16 @@ The symptoms vary, which is why this was previously mistaken for separate defect
 | Wrong snapshot state (`expected 404 to be 204`) | `gui-server-routes6` — `GET /api/flow/graph` |
 | Whole-file cascade (8+ tests) | `gui-server-run-endpoints` |
 
-Two things narrow the cause (sfdt-private#8):
+Three things narrow the cause (sfdt-private#8):
 
 - **It is not rate-limit bleed.** `apiLimiter` and `csrfLimiter` are created per-`createServer()`
-  call (`src/lib/gui-server/index.js:147-148`), so limiter state cannot cross files.
+  call (`src/lib/gui-server/index.js:148-149`), so limiter state cannot cross files.
+- **It is not module or filesystem state.** Vitest isolates each test file in its own worker
+  process, and a run of the gui-server suites leaves the working tree byte-identical.
 - **It scales with concurrency.** `npx vitest run --project cli` fails *more often* (~50%) than
   the full `npm test` across all seven projects, because the cli project alone gets more
   workers. That points at shared state between gui-server suites running concurrently in the
-  same pool — mocked-`fs` module state or port reuse — not at any one test's logic.
+  same pool — and the only resource they actually share is the loopback TCP stack.
 
 Reproduce with:
 
@@ -134,6 +149,34 @@ for i in 1 2 3 4 5 6; do npx vitest run --project cli 2>&1 | grep -E '^ *(Test F
 
 The product fails *safe* in every observed case — these are test-isolation defects, not product
 defects — but any of them could have failed a publish.
+
+**Mitigated 2026-09-02** (`test/setup-supertest-origin.js`). Every symptom above is a transport
+symptom, never a handler symptom, and the gui-server/bridge route suites are the only cli suites
+that speak real TCP: supertest builds a fresh `http.Server` and listens it for *every*
+`request(app)` call, then closes it. That was 477 listening-socket bind/close cycles per
+`--project cli` run, on the one loopback ephemeral port range every concurrent worker shares.
+The setup file now listens once per Express app, reuses that socket for the whole file, closes
+it in `afterAll`, and sends `Connection: close` so no pooled socket can be written to as the
+server retires it — 477 cycles down to 129, one per app instead of one per request. A failed
+CSRF-token pre-fetch now rejects into the test that needed it instead of sending the request
+unauthenticated and surfacing as a 403 somewhere else.
+
+**Last residual mechanism closed 2026-10-19**, on the supertest 7.2.2 → 7.3.1 bump. The shared
+socket was still bound with a wildcard `listen(0)` while the client connected to `127.0.0.1`;
+supertest moved its *own* bind to `listen(0, '127.0.0.1')` in 7.3.x precisely because a wildcard
+bind can share its port with another process's loopback listener, which is the "403 from a
+different `createGuiApp` instance" row above. The patch now binds `127.0.0.1` too and defers the
+URL until the port is known, the way 7.3.1 does. Two further traps went with it: an `EADDRINUSE`
+from that bind had no `error` listener, so it took down the whole worker (the "whole-file
+cascade" row) instead of failing one request with an attributable message; and the CSRF
+pre-fetch reused the outer request's `Server`, which under 7.3.1's refcounted factory server
+could close the socket out from under the request that asked for the token.
+
+Still not reproduced on a 4-core container, in either direction: 38 pre-change runs green (8
+`npm test`, 8 `--project cli`, 12 gui-server-only at `--maxWorkers=16` under 8× CPU contention,
+10 `npm test` at `--maxWorkers=24` with the 32768-60999 ephemeral range held at ~30k TIME-WAIT),
+then 16 post-change runs green. Green runs are therefore still necessary rather than sufficient.
+Treat the list above as live until a release cycle passes without a member appearing.
 
 What replaced it is deterministic and catches things the test job does not: `check:all-contracts`
 fails on catalog drift (which would otherwise ship a `generated/` snapshot that disagrees with
@@ -150,16 +193,16 @@ All on the release ref, before the release PR merges:
 - [ ] `npm test` and `npm run lint` clean (root workspace covers CLI + flow-core + host; run `npm run test:all` when extension/vscode/plugin changed too).
 - [ ] `npm run generate:catalogs` regenerated **from the release ref, AFTER the version bump** and committed. `generated/catalog-version.json` and `generated/packages.json` embed the package versions — bumping `package.json` without regenerating makes `check:catalogs` drift and fails the release CI. Run it as the last step before committing. The `generated/` catalogs (Commander command tree, Chrome features, GUI pages, MCP tools, parity matrix) are what the docs site and skills consume — never quote a hand-counted command number anywhere.
 - [ ] `npm run check:all-contracts` clean — catalog drift + license-string + Node-version-claim + auth-docs consistency (also enforced in CI).
-- [ ] **API-version registry current** — when Salesforce has shipped a new GA release since the last sfdt release, curate it in `src/lib/data/api-version-registry.json` (facts only from the official release notes; empty change lists are fine, wrong facts are not). `test/lib/api-version-registry.test.js` fails automatically when the registry falls behind the GA version.
+- [ ] **API-version registry current** — when Salesforce has shipped a new GA release since the last sfdt release, curate it in `src/lib/data/api-version-registry.json` (facts only from the official release notes; empty change lists are fine, wrong facts are not). `test/lib/api-version-registry.test.js` fails automatically when the registry falls behind the GA version. Re-check every Beta, developer-preview and pilot label against the newest release notes too: update its `labelChecks` entry (`status`, `confirmed`, `against`, `checked`), then raise `labelsCheckedThrough` to `maxVersion`; the same test fails while a label has no check or `labelsCheckedThrough` lags.
 - [ ] `npm run build:gui`, `npm run build:ext`, `npm run build:plugin` succeed.
 - [ ] Version-bump commit includes a synced lockfile: `npm install --package-lock-only`, stage `package-lock.json` — or CI's `npm ci` fails on the release commit.
-- [ ] **`@sfdt/flow-core` bumped at its OWN semver level, not the CLI's.** flow-core has no standalone trigger (§1) — it rides the CLI's release commit — so a patch-level CLI release will silently republish it as a patch even when it gained public API. Diff `packages/flow-core/src/index.ts` against the last released tag: any **new export** is a MINOR bump for flow-core (independently of what the CLI is doing), a **changed or removed** export is MAJOR. Move consumer ranges (`extension/`, `vscode/`, `packages/plugin/`, root) to the new `^` range in the same commit.
+- [ ] **`@sfdt/flow-core` bumped at its OWN semver level, not the CLI's.** flow-core has no standalone trigger (§1) — it rides the CLI's release commit — so a patch-level CLI release will silently republish it as a patch even when it gained public API. Diff `packages/flow-core/src/index.ts` against the last released tag: any **new export** is a MINOR bump for flow-core (independently of what the CLI is doing), a **changed or removed** export is MAJOR. Move every consumer range (root, `extension/`, `gui/`, `host/`, `vscode/`, `web/`, and any other workspace that declares it) to the new `^` range in the same commit. On 0.x a caret does not cross minors, so a missed consumer silently installs a stale registry copy. `npm run check:workspace-deps` (part of `check:all-contracts`) fails if any range differs from the root's.
 - [ ] `/pre-release-cli-test` run — smoke-tests `--help` for every registered command, derived from the Commander tree (never a hardcoded list or count).
 - [ ] `/pre-release-security` run if anything outside docs/tests changed.
 - [ ] `/pre-release-ui-test` run if anything in `gui/` changed.
 - [ ] `/validate-npm-paths` run — package-internal paths must resolve via `import.meta.url`.
 - [ ] `CHANGELOG.md` updated (Keep a Changelog format; move `[Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD`). If the bridge contract changed, call it out and reference the new `PROTOCOL_VERSION`.
-- [ ] If `@modelcontextprotocol/sdk` was bumped past 1.29.x: manual smoke of `sf mcp start` (client side) and `sfdt mcp start` (server side) — at minimum `tools/list` plus one `tools/call` round-trip.
+- [ ] If `@modelcontextprotocol/sdk` was bumped past 1.29.x: manual smoke of `sfdt mcp start` (server side) — at minimum `tools/list` plus one `tools/call` round-trip.
 
 The skills are user-invoked — they are not auto-runnable from CI.
 
@@ -181,7 +224,7 @@ into `main`.
    git push public develop
    ```
 
-2. Open the promote PR `develop → main` **on public**. Merge it as a **merge commit — never squash**. Squashing rewrites the commits, so `develop` and `main` permanently disagree and every later PR shows CONFLICTING.
+2. Open the promote PR `develop → main` **on public**. Merge it with **Create a merge commit** — never squash or rebase. The same goes for any sync PR that merges `main` back into `develop`: a squashed sync drops `main` as a parent and fixes nothing. Squashing rewrites the commits, so `develop` and `main` permanently disagree and every later PR shows CONFLICTING.
 
    ```bash
    gh pr create --repo scoobydrew83/sfdt --base main --head develop
@@ -234,12 +277,12 @@ so merging to `master` is deploying.
 
 - Bump `vscode/package.json#version` + `vscode/CHANGELOG.md` (+ README if features/settings changed — the Marketplace re-renders it on publish).
 - Verify locally: `npm run lint -w vscode && npm run test:vscode && npm run build:vscode && npm run package:vscode`.
-- On merge to `main`, `vscode-release.yml` publishes to the Marketplace and Open VSX. Workspace selection is by **path** (`-w vscode`), never package name — the manifest name is unscoped. `VSCE_PAT` missing → manual `.vsix` upload at the publisher portal.
+- On merge to `main`, `vscode-release.yml` publishes to the Marketplace and Open VSX. Workspace selection is by **path** (`-w vscode`), never package name — the manifest name is unscoped. `VSCE_PAT` or `OVSX_PAT` missing → the job fails before publishing anything; add the secret and re-run it (or, as a last resort, upload the `.vsix` by hand at the Marketplace publisher portal and with `npx ovsx publish <file>.vsix`).
 
 ### sf plugin (`@sfdt/plugin`)
 
 - Nothing to do — published by the same `ci.yml` job **after** the CLI.
-- Its oclif commands are code-generated from `createCli()`; never hand-edit them. Its `@sfdt/cli` dep is `>=` (not pinned) so the bump commit's `npm ci` never 404s; the coupled publish means installs resolve to the matching version.
+- Its oclif commands are code-generated from `createCli()`; never hand-edit them. Its `@sfdt/cli` dep is `>=0.14.1 <1.0.0`, not pinned, so the bump commit's `npm ci` never 404s. The coupled publish means installs resolve to the matching version, and the `<1.0.0` ceiling stops an old plugin from picking up a breaking 1.x CLI. `npm run check:workspace-deps` fails if the range stops accepting the CLI's own version. From a checkout, the plugin forwards to the repo's `bin/sfdt.js` (`monorepoEntrypoint` in `src/lib/forward.ts`), not the registry copy.
 
 ### flow-core / host
 
@@ -295,8 +338,9 @@ old protocol compatibility (roll forward) — don't wait days on the Store.
 
 ### Publish job failed mid-way
 
-Nothing to unwind — every publish step is idempotent, and the version check compares against
-npm's `latest`. Fix the cause, push to `main`, and the job self-heals on that run.
+Nothing to unwind. Every publish step is idempotent, and the job re-runs until a published
+GitHub Release `vX.Y.Z` exists. Fix the cause, push to `main`, and the job self-heals on that
+run. If the release ended up as a draft, the next run publishes it on the existing tag.
 
 ## 7. Post-release
 

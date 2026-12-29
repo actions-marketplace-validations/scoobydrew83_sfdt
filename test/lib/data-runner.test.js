@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('execa', () => ({ execa: vi.fn() }));
 vi.mock('glob', () => ({ glob: vi.fn() }));
-vi.mock('fs-extra', () => ({ default: { readJson: vi.fn(), ensureDir: vi.fn() } }));
+vi.mock('fs-extra', () => ({ default: { readJson: vi.fn(), ensureDir: vi.fn(), readdir: vi.fn() } }));
 
 import { execa } from 'execa';
 import { glob } from 'glob';
@@ -29,7 +29,10 @@ import {
 
 const config = { _projectRoot: '/project', data: { dir: '.sfdt/data' } };
 
-beforeEach(() => vi.resetAllMocks());
+beforeEach(() => {
+  vi.resetAllMocks();
+  fs.readdir.mockResolvedValue([]);
+});
 
 describe('extractSObject', () => {
   it('pulls the sObject from a FROM clause', () => {
@@ -121,9 +124,11 @@ describe('importDataSet', () => {
 });
 
 describe('deleteDataSet', () => {
+  const NO_MATCHES = JSON.stringify({ status: 0, result: { totalSize: 0, filePath: '<OUTPUT_FILE>' } });
+
   it('bulk deletes one sObject per distinct query target', async () => {
     fs.readJson.mockResolvedValueOnce({ queries: ['SELECT Id FROM Account', 'SELECT Id FROM Contact'] });
-    execa.mockResolvedValue({ stdout: '{}' });
+    execa.mockResolvedValue({ stdout: NO_MATCHES });
     const res = await deleteDataSet(config, 'qa', 'dev');
     expect(res.sobjects.map((s) => s.sobject)).toEqual(['Account', 'Contact']);
     expect(res.sobjects.every((s) => s.status === 'ok')).toBe(true);
@@ -147,19 +152,16 @@ describe('deleteDataSet', () => {
     fs.readJson.mockResolvedValueOnce({
       queries: ["SELECT Id FROM Account WHERE Region='US'", "SELECT Id FROM Account WHERE Region='EU'"],
     });
-    execa.mockResolvedValue({ stdout: '{}' });
+    execa.mockResolvedValue({ stdout: NO_MATCHES });
     const res = await deleteDataSet(config, 'qa', 'dev');
-    // Both Account filters must run — deduping by sObject would drop the second.
     expect(execa).toHaveBeenCalledTimes(2);
     expect(res.sobjects).toHaveLength(2);
   });
   it('records unparseable queries as skipped instead of silently dropping them', async () => {
     fs.readJson.mockResolvedValueOnce({ queries: ['SELECT Id FROM Account', 'not soql'] });
-    execa.mockResolvedValue({ stdout: '{}' });
+    execa.mockResolvedValue({ stdout: NO_MATCHES });
     const res = await deleteDataSet(config, 'qa', 'dev');
-    // Only the parseable query runs a delete…
     expect(execa).toHaveBeenCalledTimes(1);
-    // …but the skipped one is still surfaced in the results.
     expect(res.sobjects).toHaveLength(2);
     expect(res.sobjects[0]).toMatchObject({ sobject: 'Account', status: 'ok' });
     expect(res.sobjects[1]).toMatchObject({ sobject: null, status: 'skipped' });
@@ -172,10 +174,6 @@ describe('listDataSets', () => {
     expect(await listDataSets(config)).toEqual(['demo', 'qa']);
   });
 });
-
-// ---------------------------------------------------------------------------
-// Bulk API v2 loading
-// ---------------------------------------------------------------------------
 
 describe('parseCsvHeader', () => {
   it('splits a plain header and trims whitespace', () => {
@@ -295,9 +293,9 @@ describe('buildImportBulkArgs / buildUpsertBulkArgs', () => {
     ]);
   });
 
-  it('swaps --wait for --async when asked, never both', () => {
+  it('queues the job by leaving out --wait when asked to run async (sf has no --async)', () => {
     const args = buildImportBulkArgs(insert, 'dev', '/tmp/a.csv', { async: true, waitMinutes: 9 });
-    expect(args).toContain('--async');
+    expect(args).not.toContain('--async');
     expect(args).not.toContain('--wait');
   });
 

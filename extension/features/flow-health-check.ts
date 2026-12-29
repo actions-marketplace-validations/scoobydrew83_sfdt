@@ -1,8 +1,13 @@
+// Portions derived from SF Flow Utility Toolkit (c) 2026 Mark Jones,
+// MIT License. See THIRD_PARTY_NOTICES.md.
+
 import {
   buildIssueFamilies,
   calculateScore,
+  DEFAULT_RULES_CONFIG,
   evaluate,
   normalize,
+  parseApiVersion,
   type IssueFamily,
   type NormalizedFlow,
 } from '@sfdt/flow-core';
@@ -13,16 +18,11 @@ import { mountHealthModal, type HealthModalHandle, type HealthReport } from '../
 import { showToast } from '../ui/toast.js';
 import { copyToClipboard } from '../ui/clipboard.js';
 
-const DEFAULT_RULES_CONFIG = {
-  outdatedApiVersionThreshold: 6,
-  currentApiVersion: 65,
-  highDataOperationThreshold: 8,
-  namingConventions: {
-    variable: /^var[A-Z].*/,
-    formula: /^frm[A-Z].*/,
-    constant: /^con[A-Z].*/,
-  },
-};
+// GUARD(test: extension/test/flow-health-check.test.ts::U095: measures the flow's API version against the org's, not a fixed 65): the check would measure against a fixed version
+function rulesConfigFor(api: SalesforceApiClient) {
+  const orgVersion = parseApiVersion(api.apiVersion);
+  return orgVersion === null ? DEFAULT_RULES_CONFIG : { ...DEFAULT_RULES_CONFIG, currentApiVersion: orgVersion };
+}
 
 const DATA_OPERATION_TYPES = new Set([
   'GetRecords',
@@ -108,7 +108,6 @@ export interface FlowHealthCheckOptions {
   doc?: Document;
   win?: Window;
   api?: SalesforceApiClient;
-  // Test seam — pre-mount a stub modal to bypass DOM assertions.
   modal?: HealthModalHandle;
 }
 
@@ -149,9 +148,6 @@ export function createFlowHealthCheckFeature(options: FlowHealthCheckOptions = {
         return;
       }
 
-      // Read flowId from the feature's own window so it stays consistent
-      // with the context check above — the api may use a different window
-      // in tests.
       const flowId = new URL(win.location.href).searchParams.get('flowId');
       if (!flowId) {
         getModal().showError('Could not determine the current Flow ID from the URL.');
@@ -173,7 +169,7 @@ export function createFlowHealthCheckFeature(options: FlowHealthCheckOptions = {
           flowVersionId: record?.Id ?? flowId,
           flowApiName: resolvedApiName,
         });
-        const findings = evaluate(normalized, DEFAULT_RULES_CONFIG);
+        const findings = evaluate(normalized, rulesConfigFor(api));
         const issueFamilies = buildIssueFamilies(findings);
         const report = buildReport(record, normalized, issueFamilies);
         getModal().showReport(report);

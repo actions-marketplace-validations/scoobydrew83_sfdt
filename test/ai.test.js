@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('execa', () => ({
@@ -20,8 +21,6 @@ beforeEach(() => {
   vi.unstubAllGlobals();
 });
 
-// ─── getConfiguredProvider ────────────────────────────────────────────────────
-
 describe('getConfiguredProvider', () => {
   it('defaults to claude when config has no ai section', () => {
     expect(getConfiguredProvider({})).toBe('claude');
@@ -35,8 +34,6 @@ describe('getConfiguredProvider', () => {
     expect(getConfiguredProvider({ ai: { provider: 'claude' } })).toBe('claude');
   });
 });
-
-// ─── aiUnavailableMessage ─────────────────────────────────────────────────────
 
 describe('aiUnavailableMessage', () => {
   it('returns Claude CLI install instructions for claude provider', () => {
@@ -61,8 +58,6 @@ describe('aiUnavailableMessage', () => {
   });
 });
 
-// ─── isAiAvailable ────────────────────────────────────────────────────────────
-
 describe('isAiAvailable', () => {
   it('returns false when features.ai is false', async () => {
     const result = await isAiAvailable({ features: { ai: false } });
@@ -85,8 +80,6 @@ describe('isAiAvailable', () => {
   });
 });
 
-// ─── runAiPrompt ─────────────────────────────────────────────────────────────
-
 describe('runAiPrompt', () => {
   it('returns null when aiEnabled is false', async () => {
     const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -98,7 +91,7 @@ describe('runAiPrompt', () => {
 
   it('routes to claude by default and passes prompt + tools to CLI', async () => {
     execa.mockImplementation(async (_cmd, args) => {
-      if (args[0] === '--version') return { exitCode: 0 };
+      if (args[0] === '--version') return { exitCode: 0, stdout: '0.74.1' };
       return { exitCode: 0, stdout: 'review output', stderr: '' };
     });
 
@@ -118,7 +111,7 @@ describe('runAiPrompt', () => {
 
   it('routes to claude when config.ai.provider is claude', async () => {
     execa.mockImplementation(async (_cmd, args) => {
-      if (args[0] === '--version') return { exitCode: 0 };
+      if (args[0] === '--version') return { exitCode: 0, stdout: '0.74.1' };
       return { exitCode: 0, stdout: 'claude out', stderr: '' };
     });
 
@@ -132,19 +125,16 @@ describe('runAiPrompt', () => {
   });
 
   it('routes to gemini CLI when provider is gemini (read-only sandbox by default)', async () => {
-    execa.mockResolvedValue({ exitCode: 0, stdout: 'gemini result', stderr: '' });
+    execa.mockImplementation(async (_cmd, args) => ({ exitCode: 0, stdout: args[0] === '--version' ? '0.74.1' : 'gemini result', stderr: '' }));
 
     const result = await runAiPrompt('test prompt', {
       config: { ai: { provider: 'gemini' } },
     });
 
-    // First gemini call is the availability probe (`--version`); find the
-    // actual prompt invocation by its `-p` flag.
     const promptCall = execa.mock.calls.find(
       (call) => call[0] === 'gemini' && call[1]?.includes('-p'),
     );
     expect(promptCall).toBeDefined();
-    // runAiPrompt defaults allowedTools to read-only, so gemini runs in plan mode.
     expect(promptCall[1]).toContain('--approval-mode');
     expect(promptCall[1]).toContain('plan');
     expect(promptCall[1].join(' ')).toContain('test prompt');
@@ -158,26 +148,18 @@ describe('runAiPrompt', () => {
       config: { ai: { provider: 'openai' } },
     });
 
-    // First codex call is the availability probe (`--version`); the prompt
-    // invocation is the one carrying the actual prompt (not `--version`).
     const promptCall = execa.mock.calls.find(
       (call) => call[0] === 'codex' && call[1]?.[0] !== '--version',
     );
     expect(promptCall).toBeDefined();
-    // runAiPrompt defaults allowedTools to read-only, so codex runs sandboxed.
     expect(promptCall[1]).toContain('-s');
     expect(promptCall[1]).toContain('read-only');
     expect(promptCall[1][promptCall[1].length - 1]).toContain('test prompt');
     expect(result.stdout).toBe('codex result');
   });
 
-  // `allowedTools: []` means "no tools at all" — the most restrictive request a
-  // caller can make. Both providers gated the sandbox on `.length > 0`, so an
-  // empty array silently read as "no restriction" and dropped the sandbox
-  // entirely. `buildSnapshotSummary` (notifier.js) passes `[]` while feeding the
-  // model org-derived text, which is exactly where prompt injection lands.
   it('keeps gemini in plan mode when allowedTools is an EMPTY array', async () => {
-    execa.mockResolvedValue({ exitCode: 0, stdout: 'gemini result', stderr: '' });
+    execa.mockImplementation(async (_cmd, args) => ({ exitCode: 0, stdout: args[0] === '--version' ? '0.74.1' : 'gemini result', stderr: '' }));
 
     await runAiPrompt('test prompt', {
       config: { ai: { provider: 'gemini' } },
@@ -223,14 +205,11 @@ describe('runAiPrompt', () => {
   });
 });
 
-// ─── streamAiResponse ─────────────────────────────────────────────────────────
-
 describe('streamAiResponse', () => {
   const claudeConfig = { ai: { provider: 'claude' }, features: { ai: true } };
   const openaiConfig = { ai: { provider: 'openai' }, features: { ai: true } };
   const geminiConfig = { ai: { provider: 'gemini' }, features: { ai: true } };
 
-  // Returns a fake execa proc whose .stdout is an async iterable of Buffer chunks.
   function makeCLIProc(chunks, exitCode = 0, stderr = '') {
     async function* genChunks() {
       for (const chunk of chunks) {
@@ -242,6 +221,140 @@ describe('streamAiResponse', () => {
     return promise;
   }
 
+  const claudeLine = (event) => JSON.stringify(event);
+  const streamEvent = (event, parent = null) => ({ type: 'stream_event', event, parent_tool_use_id: parent });
+  const messageStart = (id) => streamEvent({ type: 'message_start', message: { id, role: 'assistant', content: [] } });
+  const blockStart = (type) => streamEvent({ type: 'content_block_start', content_block: { type } });
+  const textDelta = (text, parent) =>
+    streamEvent({ type: 'content_block_delta', delta: { type: 'text_delta', text } }, parent);
+  const assistantText = (id, text, extra = {}) => ({
+    type: 'assistant',
+    message: { id, role: 'assistant', content: [{ type: 'text', text }] },
+    parent_tool_use_id: null,
+    ...extra,
+  });
+  const resultLine = (result, extra = {}) => ({ type: 'result', subtype: 'success', is_error: false, result, ...extra });
+
+  async function runClaudeStream(events, { exitCode = 0, stderr = '' } = {}) {
+    const output = typeof events === 'string' ? events : events.map((e) => claudeLine(e) + '\n').join('');
+    let args;
+    let options;
+    execa.mockImplementation((_cmd, a, o) => {
+      if (a[0] === '--version') return Promise.resolve({ exitCode: 0, stdout: '0.74.1' });
+      args = a;
+      options = o;
+      return makeCLIProc([output], exitCode, stderr);
+    });
+    const chunks = [];
+    let error = null;
+    try {
+      await streamAiResponse([{ role: 'user', content: 'test' }], 'sys', { config: claudeConfig }, (c) => chunks.push(c));
+    } catch (err) {
+      error = err;
+    }
+    return { args, options, chunks, error };
+  }
+
+  it('Claude: starts the CLI with the options its streaming output needs, and no option it rejects', async () => {
+    const { args } = await runClaudeStream([resultLine('ok')]);
+    expect(args.slice(0, -1)).toEqual([
+      '--setting-sources', 'user',
+      '--output-format', 'stream-json',
+      '--verbose',
+      '--include-partial-messages',
+      '--allowedTools', 'Read,Grep,Glob',
+      '-p',
+    ]);
+  });
+
+  it('Claude: closes stdin, so the CLI does not wait for input before it answers', async () => {
+    const { options } = await runClaudeStream([resultLine('ok')]);
+    expect(options.stdio).toEqual(['ignore', 'pipe', 'pipe']);
+  });
+
+  it('Claude: shows the text of a captured run once', async () => {
+    const captured = readFileSync(
+      new URL('./fixtures/claude-code/stream-partial-messages.jsonl', import.meta.url),
+      'utf8',
+    );
+    const { chunks, error } = await runClaudeStream(captured);
+    expect(error).toBeNull();
+    expect(chunks).toEqual(['one two three']);
+  });
+
+  it('Claude: shows the answer once when the run has no partial events', async () => {
+    const { chunks } = await runClaudeStream([assistantText('m1', 'whole answer'), resultLine('whole answer')]);
+    expect(chunks).toEqual(['whole answer']);
+  });
+
+  it('Claude: shows the result when it is the only line with the answer', async () => {
+    const { chunks } = await runClaudeStream([resultLine('only here')]);
+    expect(chunks).toEqual(['only here']);
+  });
+
+  it('Claude: shows a message without partial events after a streamed one', async () => {
+    const { chunks } = await runClaudeStream([
+      messageStart('m1'), blockStart('text'), textDelta('Let me check.'), assistantText('m1', 'Let me check.'),
+      assistantText('m2', 'All good.'),
+      resultLine('All good.'),
+    ]);
+    expect(chunks.join('')).toBe('Let me check.\n\nAll good.');
+  });
+
+  it('Claude: separates text blocks and hides thinking, tool input and subagent text', async () => {
+    const { chunks } = await runClaudeStream([
+      messageStart('m1'),
+      blockStart('thinking'),
+      streamEvent({ type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'secret thought' } }),
+      blockStart('text'), textDelta('First '), textDelta('block.'),
+      blockStart('tool_use'),
+      streamEvent({ type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: '{"path":' } }),
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'file text' }] } },
+      textDelta('subagent text', 'tool-1'),
+      assistantText('s1', 'subagent text', { parent_tool_use_id: 'tool-1' }),
+      messageStart('m2'), blockStart('text'), textDelta('Second block.'),
+      assistantText('m2', 'Second block.'),
+      resultLine('Second block.'),
+    ]);
+    expect(chunks.join('')).toBe('First block.\n\nSecond block.');
+  });
+
+  it.each([0, 1])('Claude: reports a failed result as an error when the exit code is %i', async (exitCode) => {
+    const { chunks, error } = await runClaudeStream(
+      [
+        assistantText('m1', 'Please sign in', { error: 'authentication_failed' }),
+        resultLine('Please sign in', { is_error: true }),
+      ],
+      { exitCode },
+    );
+    expect(chunks).toEqual([]);
+    expect(error?.message).toBe('AI stream failed [claude]: Please sign in');
+  });
+
+  it('Claude: names the kind of failure when a failed result has no text', async () => {
+    const { error } = await runClaudeStream([
+      { type: 'result', subtype: 'error_during_execution', is_error: true },
+    ]);
+    expect(error?.message).toContain('error_during_execution');
+  });
+
+  it.each([
+    ['there is no output', ''],
+    ['the only line is not JSON', 'not json\n'],
+    ['the result is empty', [resultLine('')]],
+    ['a tool-only turn ends in an empty result', [
+      messageStart('m1'),
+      blockStart('tool_use'),
+      { type: 'assistant', message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'file text' }] } },
+      resultLine(''),
+    ]],
+  ])('Claude: reports that no answer came when %s', async (_case, events) => {
+    const { chunks, error } = await runClaudeStream(events);
+    expect(chunks).toEqual([]);
+    expect(error?.message).toBe('AI stream failed [claude]: Claude returned no answer. Try asking again.');
+  });
+
   it('throws on empty messages array', async () => {
     await expect(
       streamAiResponse([], 'system', { config: claudeConfig }, vi.fn()),
@@ -249,13 +362,10 @@ describe('streamAiResponse', () => {
   });
 
   it('Claude: calls onChunk with text from stream-json output', async () => {
-    const jsonLine = JSON.stringify({
-      type: 'content_block_delta',
-      delta: { type: 'text_delta', text: 'hello' },
-    });
+    const jsonLine = claudeLine(textDelta('hello'));
 
     execa.mockImplementation((_cmd, args) => {
-      if (args[0] === '--version') return Promise.resolve({ exitCode: 0 });
+      if (args[0] === '--version') return Promise.resolve({ exitCode: 0, stdout: '0.74.1' });
       return makeCLIProc([jsonLine + '\n']);
     });
 
@@ -271,7 +381,7 @@ describe('streamAiResponse', () => {
 
   it('Claude: throws when claude CLI exits non-zero', async () => {
     execa.mockImplementation((_cmd, args) => {
-      if (args[0] === '--version') return Promise.resolve({ exitCode: 0 });
+      if (args[0] === '--version') return Promise.resolve({ exitCode: 0, stdout: '0.74.1' });
       return makeCLIProc([], 1, 'API error');
     });
 
@@ -305,7 +415,8 @@ describe('streamAiResponse', () => {
   });
 
   it('Gemini: streams stdout chunks from gemini CLI to onChunk', async () => {
-    execa.mockImplementation((cmd) => {
+    execa.mockImplementation((cmd, args) => {
+      if (args[0] === '--version') return Promise.resolve({ exitCode: 0, stdout: '0.74.1' });
       if (cmd === 'gemini') return makeCLIProc(['hi ', 'there']);
       return Promise.resolve({ exitCode: 0 });
     });
@@ -321,8 +432,6 @@ describe('streamAiResponse', () => {
     expect(onChunk).toHaveBeenCalledWith('there');
     const geminiCall = execa.mock.calls.find((c) => c[0] === 'gemini');
     expect(geminiCall).toBeDefined();
-    // Stream path forces Gemini into the read-only 'plan' approval mode so
-    // prompt-injected commit messages cannot trigger destructive tool use.
     expect(geminiCall[1]).toContain('--approval-mode');
     expect(geminiCall[1]).toContain('plan');
     expect(geminiCall[1]).toContain('-p');
@@ -345,7 +454,8 @@ describe('streamAiResponse', () => {
   });
 
   it('Gemini: throws when gemini CLI exits non-zero', async () => {
-    execa.mockImplementation((cmd) => {
+    execa.mockImplementation((cmd, args) => {
+      if (args[0] === '--version') return Promise.resolve({ exitCode: 0, stdout: '0.74.1' });
       if (cmd === 'gemini') return makeCLIProc([], 1, 'gemini error');
       return Promise.resolve({ exitCode: 0 });
     });
@@ -377,14 +487,10 @@ describe('streamAiResponse', () => {
   });
 
   it('Claude: processes remaining buffer content without trailing newline', async () => {
-    const jsonLine = JSON.stringify({
-      type: 'content_block_delta',
-      delta: { type: 'text_delta', text: 'buffered' },
-    });
+    const jsonLine = claudeLine(textDelta('buffered'));
 
     execa.mockImplementation((_cmd, args) => {
-      if (args[0] === '--version') return Promise.resolve({ exitCode: 0 });
-      // No trailing newline — forces the remaining buffer path
+      if (args[0] === '--version') return Promise.resolve({ exitCode: 0, stdout: '0.74.1' });
       return makeCLIProc([jsonLine]);
     });
 
@@ -399,14 +505,11 @@ describe('streamAiResponse', () => {
   });
 
   it('includes conversation history when multiple messages are passed', async () => {
-    const jsonLine = JSON.stringify({
-      type: 'content_block_delta',
-      delta: { type: 'text_delta', text: 'ok' },
-    });
+    const jsonLine = claudeLine(textDelta('ok'));
 
     let capturedArgs;
     execa.mockImplementation((_cmd, args) => {
-      if (args[0] === '--version') return Promise.resolve({ exitCode: 0 });
+      if (args[0] === '--version') return Promise.resolve({ exitCode: 0, stdout: '0.74.1' });
       capturedArgs = args;
       return makeCLIProc([jsonLine + '\n']);
     });
@@ -444,8 +547,6 @@ describe('streamAiResponse', () => {
     ).rejects.toThrow('AI stream failed [openai]');
   });
 });
-
-// ─── HTTP (OpenAI-compatible) provider ────────────────────────────────────────
 
 describe('providerSupportsAgenticTools', () => {
   it('is false for http and true for CLI providers', () => {
@@ -492,7 +593,6 @@ describe('http provider — isAiAvailable', () => {
     vi.stubGlobal('fetch', fetchMock);
     const ok = await isAiAvailable({
       features: { ai: true },
-      // Unique host avoids the per-process availability cache from prior tests.
       ai: { provider: 'http', baseURL: 'https://cloud-no-probe.example/api/v1', apiKeyEnv: 'OPENROUTER_API_KEY' },
     });
     expect(ok).toBe(true);
@@ -567,6 +667,31 @@ describe('http provider — runAiPrompt', () => {
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toMatch(/401/);
   });
+
+  it('hides the API key and header values an endpoint or fetch repeats in an error', async () => {
+    vi.stubEnv('SFDT_TEST_AI_KEY', 'fake-key-123456');
+    vi.stubEnv('SFDT_TEST_AI_HEADER', 'fake-gateway-654321');
+    const config = { ai: { provider: 'http', baseURL: 'http://localhost:1/v1', apiKeyEnv: 'SFDT_TEST_AI_KEY', headersEnv: { 'x-gw': 'SFDT_TEST_AI_HEADER' } } };
+    const echo = 'bad key fake-key-123456 and fake-gateway-654321';
+    vi.stubEnv('SFDT_TEST_AI_ENCODED', 'fake/way=1+2');
+    config.ai.headersEnv['x-enc'] = 'SFDT_TEST_AI_ENCODED';
+    try {
+      const texts = [];
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 401, statusText: 'Unauthorized', text: async () => `${echo} ${encodeURIComponent('fake/way=1+2')}` }));
+      texts.push((await runAiPrompt('p', { config })).stderr);
+      texts.push(await streamAiResponse([{ role: 'user', content: 'p' }], 's', { config }, () => {}).then(() => '', (err) => err.message));
+      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error(`${echo} at http://me:pass@localhost`)));
+      texts.push((await runAiPrompt('p', { config })).stderr);
+      texts.push(await streamAiResponse([{ role: 'user', content: 'p' }], 's', { config }, () => {}).then(() => '', (err) => err.message));
+      for (const text of texts) {
+        expect(text).toContain('bad key [REDACTED] and [REDACTED]');
+        expect(text).not.toMatch(/fake-|me:pass/);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe('http provider — streamAiResponse', () => {
@@ -603,8 +728,6 @@ describe('http provider — streamAiResponse', () => {
 
   it('processes a trailing event when the server closes without [DONE]', async () => {
     vi.stubEnv('TEST_KEY', 'sk-abc');
-    // Last event has no terminating blank line and there is no [DONE] sentinel —
-    // it must still be flushed from the buffer after the stream ends.
     const sse = [
       'data: ' + JSON.stringify({ choices: [{ delta: { content: 'A' } }] }) + '\n\n',
       'data: ' + JSON.stringify({ choices: [{ delta: { content: 'B' } }] }),
@@ -621,6 +744,75 @@ describe('http provider — streamAiResponse', () => {
     );
 
     expect(onChunk).toHaveBeenCalledWith('A');
-    expect(onChunk).toHaveBeenCalledWith('B'); // tail event not dropped
+    expect(onChunk).toHaveBeenCalledWith('B');
+  });
+});
+
+describe('ai provider guards', () => {
+  const http = (ai = {}) => ({ features: { ai: true }, ai: { provider: 'http', baseURL: 'https://api.example.com/v1', ...ai } });
+  const hi = [{ role: 'user', content: 'hi' }];
+  const sse = (text) => new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`);
+
+  it('asks an unreachable local server again instead of caching the failure', async () => {
+    const config = http({ baseURL: 'http://localhost:45991/v1' });
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new Error('refused')).mockResolvedValue({ ok: true }));
+    expect(await isAiAvailable(config)).toBe(false);
+    expect(await isAiAvailable(config)).toBe(true);
+  });
+
+  it('does not treat a lookalike host as loopback', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    await isAiAvailable(http({ baseURL: 'http://127.0.0.1.example.com/v1' }));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('returns a failure, not null, when the http provider has no baseURL', async () => {
+    expect(await runAiPrompt('hello', { config: http({ baseURL: '' }) })).toMatchObject({ exitCode: 1 });
+  });
+
+  it('streams codex in its read-only sandbox', async () => {
+    execa.mockImplementation((_cmd, args) => {
+      const proc = Promise.resolve({ exitCode: 0, stderr: '' });
+      if (args[0] !== '--version') proc.stdout = (async function* () {})();
+      return proc;
+    });
+    await streamAiResponse(hi, 'system', { config: { features: { ai: true }, ai: { provider: 'openai' } } }, vi.fn());
+    expect(execa.mock.calls.at(-1)[1].slice(0, 2)).toEqual(['-s', 'read-only']);
+  });
+
+  it('cancelling the http process aborts the request', async () => {
+    let signal;
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      signal = init.signal;
+      return { ok: true, body: (async function* () {})() };
+    }));
+    let proc;
+    await streamAiResponse(hi, 'system', { config: http() }, vi.fn(), (p) => { proc = p; });
+    proc.kill();
+    expect(signal.aborted).toBe(true);
+  });
+
+  it('a stream that keeps sending is not cut off by the timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      let signal;
+      vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+        signal = init.signal;
+        return {
+          ok: true,
+          body: (async function* () {
+            for (const text of ['a', 'b', 'c']) {
+              vi.advanceTimersByTime(60);
+              yield sse(text);
+            }
+          })(),
+        };
+      }));
+      await streamAiResponse(hi, 'system', { config: http({ timeoutMs: 100 }) }, vi.fn());
+      expect(signal.aborted).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

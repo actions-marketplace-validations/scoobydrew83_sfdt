@@ -1,4 +1,4 @@
-import { execa } from 'execa';
+import { execa } from './exec.js';
 
 /**
  * Thin SOQL helper over the Salesforce CLI (`sf data query --json`).
@@ -10,6 +10,30 @@ import { execa } from 'execa';
  * Mirrors the conventions in org-inventory.js: shells `sf`, parses stdout JSON,
  * and surfaces the org alias safely in error messages.
  */
+
+const OUTPUT_GRACE_MS = 500;
+
+/**
+ * Run `sf` with a time limit that holds when sf leaves a child process behind.
+ *
+ * execa stops sf at the limit and then waits for sf's output to end. sf can be a
+ * wrapper script with a child process: a child that lives on keeps that output
+ * open, and execa (and after it this process, which cannot exit) waiting for as
+ * long as the child lives. Shortly after the limit the output is let go, and
+ * execa reports the timeout it has already recorded.
+ */
+async function runWithTimeLimit(args, timeoutMs) {
+  const subprocess = execa('sf', args, { timeout: timeoutMs });
+  const letGo = setTimeout(() => {
+    subprocess.stdout?.destroy();
+    subprocess.stderr?.destroy();
+  }, timeoutMs + OUTPUT_GRACE_MS);
+  try {
+    return await subprocess;
+  } finally {
+    clearTimeout(letGo);
+  }
+}
 
 /**
  * Shared execa core for query()/rawQuery(): builds the `sf data query` argv,
@@ -36,12 +60,9 @@ async function _execQuery(orgAlias, soql, { tooling = false, all = false, timeou
 
   let result;
   try {
-    result = timeoutMs ? await execa('sf', args, { timeout: timeoutMs }) : await execa('sf', args);
+    result = timeoutMs ? await runWithTimeLimit(args, timeoutMs) : await execa('sf', args);
   } catch (err) {
-    // sf usually writes its JSON error envelope to stdout, but some commands
-    // route it to stderr — check both for the structured message. Only commit
-    // to the stdout parse when it actually carries a message, otherwise a
-    // messageless stdout envelope would mask a real message on stderr.
+    // GUARD(test: test/lib/org-query.test.js::is read from stderr when the envelope on stdout has no message): an envelope without a message would hide the one on stderr
     const fromOut = safeParse(err.stdout);
     const parsed = fromOut?.message ? fromOut : safeParse(err.stderr);
     if (parsed?.message) {
@@ -62,10 +83,19 @@ async function _execQuery(orgAlias, soql, { tooling = false, all = false, timeou
  * @param {object} [options]
  * @param {boolean} [options.tooling] - Use the Tooling API (`--use-tooling-api`).
  * @param {boolean} [options.all] - Include deleted/archived rows (`--all-rows`).
+ * @param {boolean} [options.strict] - Throw (code `SFDT_QUERY_UNREADABLE`) when sf
+ *   exits 0 but prints no readable result (empty or truncated stdout, no `records`
+ *   array) instead of returning `[]`. For callers that report "none found" from an
+ *   empty result and must not say so for output they could not read.
  * @returns {Promise<Array<object>>} Query records (empty array when none).
  */
 export async function query(orgAlias, soql, options = {}) {
   const result = await _execQuery(orgAlias, soql, options);
+  if (options.strict && !Array.isArray(result?.records)) {
+    const e = new Error('sf data query printed no readable result');
+    e.code = 'SFDT_QUERY_UNREADABLE';
+    throw e;
+  }
   return result?.records ?? [];
 }
 
@@ -80,10 +110,7 @@ export async function query(orgAlias, soql, options = {}) {
  * @returns {Promise<number>}
  */
 export async function count(orgAlias, soql, options = {}) {
-  // Use rawQuery and return totalSize: a `SELECT COUNT() FROM …` query returns
-  // an empty `records` array with the real count in `totalSize`, so counting
-  // records.length would always yield 0. totalSize is also correct for normal
-  // (non-aggregate) queries.
+  // GUARD(test: test/lib/org-query.test.js::returns totalSize for an aggregate COUNT): a COUNT() query returns no records, only totalSize
   const { totalSize } = await rawQuery(orgAlias, soql, options);
   return totalSize;
 }

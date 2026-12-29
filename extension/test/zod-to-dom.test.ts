@@ -59,4 +59,37 @@ describe('zod-to-dom buildField', () => {
   it('throws on unsupported Zod types', () => {
     expect(() => buildField(z.bigint(), 0n as never)).toThrow(/Unsupported zod type/i);
   });
+
+  describe('unwraps ZodOptional / ZodDefault to the inner type', () => {
+    it('renders a defaulted string as its inner text input', () => {
+      const { node, getValue } = buildField(z.string().default('x'), 'hello');
+      const input = node as HTMLInputElement;
+      expect(input.type).toBe('text');
+      expect(input.value).toBe('hello');
+      expect(getValue()).toBe('hello');
+    });
+
+    it('renders an optional boolean as its inner checkbox', () => {
+      const { node, getValue } = buildField(z.boolean().optional(), true);
+      const input = node as HTMLInputElement;
+      expect(input.type).toBe('checkbox');
+      expect(input.checked).toBe(true);
+      expect(getValue()).toBe(true);
+    });
+
+    it('unwraps a defaulted enum to a select, preserving its options', () => {
+      const { node } = buildField(z.enum(['list', 'calendar']).default('list'), 'calendar');
+      const select = node as HTMLSelectElement;
+      expect(select.tagName).toBe('SELECT');
+      expect([...select.options].map((o) => o.value)).toEqual(['list', 'calendar']);
+      expect(select.value).toBe('calendar');
+    });
+
+    it('unwraps nested wrappers down to the inner type', () => {
+      const { node } = buildField(z.number().default(7).optional(), 42);
+      const input = node as HTMLInputElement;
+      expect(input.type).toBe('number');
+      expect(input.value).toBe('42');
+    });
+  });
 });

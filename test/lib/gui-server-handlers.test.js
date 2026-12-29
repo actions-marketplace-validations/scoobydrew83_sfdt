@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 vi.mock('fs-extra', () => ({
   default: {
     readFile: vi.fn(),
+    realpath: vi.fn(async (p) => p),
   },
 }));
 
@@ -21,8 +22,6 @@ import {
 } from '../../src/lib/gui-server/handlers.js';
 
 beforeEach(() => vi.clearAllMocks());
-
-// ─── removeComponentFromXml ───────────────────────────────────────────────────
 
 const SAMPLE_XML = `<?xml version="1.0" encoding="UTF-8"?>
 <Package xmlns="http://soap.sforce.com/2006/04/metadata">
@@ -69,8 +68,6 @@ describe('removeComponentFromXml', () => {
   });
 });
 
-// ─── addComponentToXml ───────────────────────────────────────────────────────
-
 describe('addComponentToXml', () => {
   it('adds a member to an existing type block', () => {
     const result = addComponentToXml(SAMPLE_XML, 'ApexClass', 'NewClass');
@@ -109,8 +106,6 @@ describe('addComponentToXml', () => {
   });
 });
 
-// ─── findFileForMember ────────────────────────────────────────────────────────
-
 describe('findFileForMember', () => {
   const files = [
     '/project/force-app/main/default/classes/MyClass.cls-meta.xml',
@@ -138,7 +133,6 @@ describe('findFileForMember', () => {
   });
 
   it('returns undefined when compound member last part matches but parent directory does not', () => {
-    // member = 'Contact.MyField__c' — lastName matches 'MyField__c' but dir must contain 'Contact'
     const result = findFileForMember(files, 'Contact.MyField__c');
     expect(result).toBeUndefined();
   });
@@ -152,8 +146,6 @@ describe('findFileForMember', () => {
     expect(findFileForMember(dashFiles, 'MyClass')).toBe('/project/classes/MyClass-meta.xml');
   });
 });
-
-// ─── retrieveComponentXml ────────────────────────────────────────────────────
 
 describe('retrieveComponentXml', () => {
   let retrieveComponentXml;
@@ -216,17 +208,13 @@ describe('retrieveComponentXml', () => {
     fsMock.readFile.mockResolvedValueOnce('<xml/>');
 
     const result = await retrieveComponentXml('my-org!', 'ApexClass', 'MyClass', '/tmp');
-    // Should succeed — special chars are replaced with _
     expect(result).toBe('<xml/>');
-    // Verify the --output-dir arg does not contain original special chars
     const callArgs = vi.mocked(execaMock).mock.calls[0][1];
     const outputDirIdx = callArgs.indexOf('--output-dir');
     expect(callArgs[outputDirIdx + 1]).not.toContain('-');
     expect(callArgs[outputDirIdx + 1]).not.toContain('!');
   });
 });
-
-// ─── batchRetrieveTypeMembers ─────────────────────────────────────────────────
 
 describe('batchRetrieveTypeMembers', () => {
   let batchRetrieveTypeMembers;
@@ -285,7 +273,6 @@ describe('batchRetrieveTypeMembers', () => {
     const { default: fsMock } = await import('fs-extra');
 
     vi.mocked(execaMock).mockResolvedValueOnce({ exitCode: 0, stdout: '', stderr: '' });
-    // Only one file returned even though two members were requested
     vi.mocked(globMock).mockResolvedValueOnce(['/tmp/dev_ApexClass/classes/MyClass.cls-meta.xml']);
     fsMock.readFile.mockResolvedValueOnce('<MyClass/>');
 
@@ -304,15 +291,12 @@ describe('batchRetrieveTypeMembers', () => {
     await batchRetrieveTypeMembers('dev', 'ApexClass', ['ClassA', 'ClassB'], '/tmp');
 
     const callArgs = vi.mocked(execaMock).mock.calls[0][1];
-    // Should have --metadata ApexClass:ClassA --metadata ApexClass:ClassB
     const metaIndices = callArgs.reduce((acc, val, i) => (val === '--metadata' ? [...acc, i] : acc), []);
     expect(metaIndices).toHaveLength(2);
     expect(callArgs[metaIndices[0] + 1]).toBe('ApexClass:ClassA');
     expect(callArgs[metaIndices[1] + 1]).toBe('ApexClass:ClassB');
   });
 });
-
-// ─── readLocalComponentXml ───────────────────────────────────────────────────
 
 describe('readLocalComponentXml', () => {
   let readLocalComponentXml;
@@ -347,7 +331,6 @@ describe('readLocalComponentXml', () => {
   it('returns null when glob returns files but none are xml, cls, or trigger', async () => {
     const { glob: globMock } = await import('glob');
 
-    // Only a .js file — not in the accepted extensions list
     vi.mocked(globMock).mockResolvedValueOnce(['/project/force-app/main/default/lwc/MyComp/MyComp.js']);
 
     const config = { _projectRoot: '/project', defaultSourcePath: 'force-app/main/default' };
@@ -387,7 +370,6 @@ describe('readLocalComponentXml', () => {
     const config = { defaultSourcePath: 'force-app/main/default' };
     const result = await readLocalComponentXml(config, 'ApexClass', 'MyClass');
     expect(result).toBeNull();
-    // glob should have been called with a cwd derived from process.cwd() + defaultSourcePath
     const callOpts = vi.mocked(globMock).mock.calls[0][1];
     expect(callOpts.cwd).toContain('force-app/main/default');
   });
@@ -407,7 +389,6 @@ describe('readLocalComponentXml', () => {
   it('returns null when the matched file is outside the absSource directory', async () => {
     const { glob: globMock } = await import('glob');
 
-    // A file path that is outside the source root (path.relative would start with '..')
     vi.mocked(globMock).mockResolvedValueOnce(['/etc/passwd.xml']);
 
     const config = { _projectRoot: '/project', defaultSourcePath: 'force-app/main/default' };

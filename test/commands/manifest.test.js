@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
 import { Command } from 'commander';
 import path from 'path';
 
@@ -14,6 +14,9 @@ vi.mock('fs-extra', () => ({
   default: {
     ensureDir: vi.fn(),
     writeFile: vi.fn(),
+    lstat: async () => ({}),
+    mkdir: async () => {},
+    realpath: async (p) => p,
     pathExists: vi.fn(),
   },
 }));
@@ -21,6 +24,7 @@ vi.mock('fs-extra', () => ({
 vi.mock('../../src/lib/ai.js', () => ({
   isAiAvailable: vi.fn(), aiUnavailableMessage: vi.fn().mockReturnValue("AI provider not available"),
   runAiPrompt: vi.fn(),
+  getConfiguredProvider: (config) => config?.ai?.provider || 'claude',
 }));
 
 vi.mock('../../src/lib/output.js', () => ({
@@ -40,6 +44,7 @@ import { loadConfig } from '../../src/lib/config.js';
 import { isAiAvailable, runAiPrompt } from '../../src/lib/ai.js';
 import { print } from '../../src/lib/output.js';
 import { registerManifestCommand } from '../../src/commands/manifest.js';
+import { gitAnswersFromStubbedDiff } from '../helpers/git-stub.js';
 
 function createProgram() {
   const program = new Command();
@@ -65,12 +70,19 @@ const multiPkgConfig = {
   ],
 };
 
+const stdinWasTTY = process.stdin.isTTY;
+afterAll(() => {
+  process.stdin.isTTY = stdinWasTTY;
+});
+
 beforeEach(() => {
   vi.resetAllMocks();
   process.exitCode = undefined;
+  process.stdin.isTTY = true;
   loadConfig.mockResolvedValue(defaultConfig);
   fs.ensureDir.mockResolvedValue();
   fs.writeFile.mockResolvedValue();
+  execa.mockImplementation(gitAnswersFromStubbedDiff(execa));
 });
 
 describe('manifest command', () => {
@@ -81,24 +93,40 @@ describe('manifest command', () => {
     ].join('\n');
 
     execa
-      .mockResolvedValueOnce({ exitCode: 0, stdout: 'abc1234' }) // merge-base
-      .mockResolvedValueOnce({ exitCode: 0, stdout: diffOutput }); // git diff
+      .mockResolvedValueOnce({ exitCode: 0, stdout: 'abc1234' })
+      .mockResolvedValueOnce({ exitCode: 0, stdout: diffOutput });
 
     await createProgram().parseAsync(['node', 'sfdt', 'manifest']);
 
     expect(fs.writeFile).toHaveBeenCalledWith(
       expect.stringContaining('preview-package.xml'),
       expect.stringContaining('<name>ApexClass</name>'),
+      expect.anything(),
     );
     expect(print.success).toHaveBeenCalledWith(
       expect.stringContaining('preview-package.xml'),
     );
   });
 
+  it('U012: a project without sourceApiVersion gets the api-version registry value, not 63.0', async () => {
+    const { CURRENT_API_VERSION } = await import('../helpers/current-api-version.js');
+    const { sourceApiVersion: _omit, ...noVersion } = defaultConfig;
+    loadConfig.mockResolvedValue(noVersion);
+    execa
+      .mockResolvedValueOnce({ exitCode: 0, stdout: 'abc1234' })
+      .mockResolvedValueOnce({ exitCode: 0, stdout: 'A\tforce-app/main/default/classes/Foo.cls' });
+
+    await createProgram().parseAsync(['node', 'sfdt', 'manifest']);
+
+    const [, xml] = fs.writeFile.mock.calls.find(([p]) => String(p).endsWith('preview-package.xml'));
+    expect(xml).toContain(`<version>${CURRENT_API_VERSION}</version>`);
+    expect(xml).not.toContain('<version>63.0</version>');
+  });
+
   it('warns when no metadata changes detected', async () => {
     execa
-      .mockResolvedValueOnce({ exitCode: 0, stdout: 'abc1234' }) // merge-base
-      .mockResolvedValueOnce({ exitCode: 0, stdout: '' }); // empty diff
+      .mockResolvedValueOnce({ exitCode: 0, stdout: 'abc1234' })
+      .mockResolvedValueOnce({ exitCode: 0, stdout: '' });
 
     await createProgram().parseAsync(['node', 'sfdt', 'manifest']);
 
@@ -151,11 +179,10 @@ describe('manifest command', () => {
       'manifest/destructive.xml',
     ]);
 
-    // The additive manifest should be written too (even if empty),
-    // but the destructive one is what we test here.
     expect(fs.writeFile).toHaveBeenCalledWith(
       expect.stringContaining('destructive.xml'),
       expect.stringContaining('<name>ApexClass</name>'),
+      expect.anything(),
     );
   });
 
@@ -220,6 +247,57 @@ describe('manifest command', () => {
     );
   });
 
+  describe('without a terminal', () => {
+    const DIFF = 'A\tforce-app/main/default/classes/Foo.cls';
+    beforeEach(() => {
+      process.stdin.isTTY = false;
+      loadConfig.mockResolvedValue({ ...defaultConfig, features: { ai: true } });
+      isAiAvailable.mockResolvedValue(true);
+      execa
+        .mockResolvedValueOnce({ exitCode: 0, stdout: 'abc1234' })
+        .mockResolvedValueOnce({ exitCode: 0, stdout: DIFF });
+    });
+
+    it('U013: does not start the AI session when --ai-cleanup was not given', async () => {
+      await createProgram().parseAsync(['node', 'sfdt', 'manifest']);
+
+      expect(runAiPrompt).not.toHaveBeenCalled();
+      expect(print.info).toHaveBeenCalledWith(expect.stringContaining('--ai-cleanup'));
+    });
+
+    it('U013: SFDT_NON_INTERACTIVE=true counts as no terminal even when stdin is one', async () => {
+      process.stdin.isTTY = true;
+      vi.stubEnv('SFDT_NON_INTERACTIVE', 'true');
+      await createProgram().parseAsync(['node', 'sfdt', 'manifest']);
+      vi.unstubAllEnvs();
+
+      expect(runAiPrompt).not.toHaveBeenCalled();
+    });
+
+    it('U013: --ai-cleanup asks once, without an interactive session, and prints the answer', async () => {
+      runAiPrompt.mockResolvedValue({ stdout: 'Nothing is missing.', exitCode: 0 });
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      await createProgram().parseAsync(['node', 'sfdt', 'manifest', '--ai-cleanup']);
+
+      expect(runAiPrompt).toHaveBeenCalledTimes(1);
+      expect(runAiPrompt).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ interactive: false }));
+      expect(log).toHaveBeenCalledWith('Nothing is missing.');
+      log.mockRestore();
+    });
+  });
+
+  it('U013: at a terminal the AI session still starts on its own when features.ai is on', async () => {
+    loadConfig.mockResolvedValue({ ...defaultConfig, features: { ai: true } });
+    isAiAvailable.mockResolvedValue(true);
+    execa
+      .mockResolvedValueOnce({ exitCode: 0, stdout: 'abc1234' })
+      .mockResolvedValueOnce({ exitCode: 0, stdout: 'A\tforce-app/main/default/classes/Foo.cls' });
+
+    await createProgram().parseAsync(['node', 'sfdt', 'manifest']);
+
+    expect(runAiPrompt).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ interactive: true }));
+  });
+
   it('sets exitCode 1 on failure', async () => {
     loadConfig.mockRejectedValue(new Error('no config'));
 
@@ -241,6 +319,7 @@ describe('manifest command', () => {
     expect(fs.writeFile).toHaveBeenCalledWith(
       expect.stringContaining('rl-1.2.3-package.xml'),
       expect.any(String),
+      expect.anything(),
     );
   });
 
@@ -256,6 +335,7 @@ describe('manifest command', () => {
     expect(fs.writeFile).toHaveBeenCalledWith(
       expect.stringContaining('rl-sprint-42-package.xml'),
       expect.any(String),
+      expect.anything(),
     );
   });
 
@@ -272,6 +352,7 @@ describe('manifest command', () => {
     expect(fs.writeFile).toHaveBeenCalledWith(
       expect.stringContaining(`rl-${today}-package.xml`),
       expect.any(String),
+      expect.anything(),
     );
   });
 
@@ -285,14 +366,13 @@ describe('manifest command', () => {
 
     await createProgram().parseAsync(['node', 'sfdt', 'manifest', '--package', 'marketing']);
 
-    // git diff should have been called with the package-specific path
     const diffCall = execa.mock.calls.find((c) => c[1]?.includes('--name-status'));
     expect(diffCall[1]).toContain('force-app/marketing/');
 
-    // output filename should include the package name
     expect(fs.writeFile).toHaveBeenCalledWith(
       expect.stringContaining('preview-package.xml'),
       expect.any(String),
+      expect.anything(),
     );
   });
 
@@ -311,6 +391,7 @@ describe('manifest command', () => {
     expect(fs.writeFile).toHaveBeenCalledWith(
       expect.stringContaining('rl-2.0.0-marketing-package.xml'),
       expect.any(String),
+      expect.anything(),
     );
   });
 
@@ -336,10 +417,10 @@ describe('manifest command', () => {
 
     await createProgram().parseAsync(['node', 'sfdt', 'manifest', '--name', '3.0.0']);
 
-    // With subpath layout and pkgTarget=all, subdir should be 'all'
     expect(fs.writeFile).toHaveBeenCalledWith(
       expect.stringContaining(path.join('all', 'rl-3.0.0-package.xml')),
       expect.any(String),
+      expect.anything(),
     );
   });
 
@@ -370,7 +451,7 @@ describe('manifest command', () => {
     expect(process.exitCode).toBe(1);
   });
 
-  it('diffs the deduplicated package roots when --package=all with multiple packages', async () => {
+  it('I153: diffs each package directory, whole, when --package=all with multiple packages', async () => {
     loadConfig.mockResolvedValue(multiPkgConfig);
     const diffOutput = 'A\tforce-app/marketing/classes/LeadHelper.cls';
     execa
@@ -380,8 +461,7 @@ describe('manifest command', () => {
     await createProgram().parseAsync(['node', 'sfdt', 'manifest']);
 
     const diffCall = execa.mock.calls.find((c) => c[1]?.includes('--name-status'));
-    // both package roots collapse to the single 'force-app/' prefix
-    expect(diffCall[1]).toContain('force-app/');
+    expect(diffCall[1].slice(diffCall[1].indexOf('--') + 1)).toEqual(['force-app/main/default/', 'force-app/marketing/']);
     expect(fs.writeFile).toHaveBeenCalled();
   });
 
@@ -398,24 +478,119 @@ describe('manifest command', () => {
     expect(fs.writeFile).toHaveBeenCalledWith(
       expect.stringContaining('custom.xml'),
       expect.stringContaining('<name>ApexClass</name>'),
+      expect.anything(),
     );
   });
 
-  it('warns about unmapped files and truncates the list past 10', async () => {
+  it('U009: fails with exit code 1 and writes nothing when a changed file maps to no metadata type', async () => {
     const lines = ['A\tforce-app/main/default/classes/Foo.cls'];
-    for (let i = 0; i < 11; i++) {
+    for (let i = 0; i < 3; i++) {
       lines.push(`A\tforce-app/main/default/notes/file${i}.txt`);
     }
     execa
       .mockResolvedValueOnce({ exitCode: 0, stdout: 'abc1234' })
       .mockResolvedValueOnce({ exitCode: 0, stdout: lines.join('\n') });
 
+    await createProgram().parseAsync(['node', 'sfdt', 'manifest', '--destructive', 'manifest/d.xml']);
+
+    expect(process.exitCode).toBe(1);
+    expect(fs.writeFile).not.toHaveBeenCalled();
+    const message = print.error.mock.calls.map((c) => c[0]).join('\n');
+    expect(message).toContain('3 changed file(s) map to no metadata type');
+    expect(message).toContain('force-app/main/default/notes/file0.txt');
+    expect(message).toContain('force-app/main/default/notes/file2.txt');
+    expect(message).toContain('.forceignore');
+  });
+
+  it('U009: --print does not print a manifest that leaves unmapped files out', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    execa
+      .mockResolvedValueOnce({ exitCode: 0, stdout: 'abc1234' })
+      .mockResolvedValueOnce({
+        exitCode: 0,
+        stdout: 'A\tforce-app/main/default/classes/Foo.cls\nA\tforce-app/main/default/notes/readme.txt',
+      });
+
+    await createProgram().parseAsync(['node', 'sfdt', 'manifest', '--print']);
+
+    expect(process.exitCode).toBe(1);
+    expect(logSpy).not.toHaveBeenCalled();
+    logSpy.mockRestore();
+  });
+
+  it('U009: writes members for types the old suffix table skipped, resolved next to the head tree', async () => {
+    execa.mockImplementation(async (cmd, args) => {
+      if (args.includes('merge-base')) return { exitCode: 0, stdout: 'abc1234' };
+      if (args.includes('diff')) {
+        return {
+          exitCode: 0,
+          stdout: [
+            'M\tforce-app/main/default/objects/Account/compactLayouts/Summary.compactLayout-meta.xml',
+            'M\tforce-app/main/default/staticresources/charts/js/chart.js',
+            'M\tforce-app/main/default/classes/Foo.cls-meta.xml',
+          ].join('\n'),
+        };
+      }
+      if (args.includes('ls-tree')) {
+        return {
+          exitCode: 0,
+          stdout: [
+            'force-app/main/default/objects/Account/compactLayouts/Summary.compactLayout-meta.xml',
+            'force-app/main/default/staticresources/charts.resource-meta.xml',
+            'force-app/main/default/staticresources/charts/js/chart.js',
+            'force-app/main/default/classes/Foo.cls',
+            'force-app/main/default/classes/Foo.cls-meta.xml',
+          ].join('\0'),
+        };
+      }
+      return { exitCode: 1, stdout: '', stderr: 'not stubbed' };
+    });
+
     await createProgram().parseAsync(['node', 'sfdt', 'manifest']);
 
-    expect(print.warning).toHaveBeenCalledWith(
-      expect.stringContaining('could not be mapped to a metadata type'),
-    );
-    expect(print.step).toHaveBeenCalledWith(expect.stringContaining('... and 1 more'));
+    expect(process.exitCode).toBeUndefined();
+    const [, xml] = fs.writeFile.mock.calls.find(([p]) => String(p).endsWith('preview-package.xml'));
+    expect(xml).toContain('<members>Account.Summary</members>\n        <name>CompactLayout</name>');
+    expect(xml).toContain('<members>charts</members>\n        <name>StaticResource</name>');
+    expect(xml).toContain('<members>Foo</members>\n        <name>ApexClass</name>');
+  });
+
+  it('U011: a changed path the file list of its ref does not hold fails the command and writes nothing', async () => {
+    execa.mockImplementation(async (cmd, args) => {
+      if (args.includes('merge-base')) return { exitCode: 0, stdout: 'abc1234' };
+      if (args.includes('diff')) {
+        return { exitCode: 0, stdout: 'D\0force-app/main/default/lwc/card/aper\\303\\247u.html\0' };
+      }
+      if (args.includes('ls-tree')) {
+        const atHead = [
+          'force-app/main/default/lwc/card/card.js',
+          'force-app/main/default/lwc/card/card.js-meta.xml',
+        ];
+        const files = args.includes('abc1234') ? [...atHead, 'force-app/main/default/lwc/card/aperçu.html'] : atHead;
+        return { exitCode: 0, stdout: files.join('\0') };
+      }
+      return { exitCode: 1, stdout: '', stderr: 'not stubbed' };
+    });
+
+    await createProgram().parseAsync(['node', 'sfdt', 'manifest', '--destructive', 'manifest/destructiveChanges.xml']);
+
+    expect(process.exitCode).toBe(1);
+    expect(print.error).toHaveBeenCalledWith(expect.stringMatching(/file list of the base ref does not hold[\s\S]*Nothing was written/));
+    expect(fs.writeFile).not.toHaveBeenCalled();
+  });
+
+  it('U011: fails and writes nothing when git cannot list the files of a ref, instead of judging deletions from the changed paths', async () => {
+    execa.mockImplementation(async (cmd, args) => {
+      if (args.includes('merge-base')) return { exitCode: 0, stdout: 'abc1234' };
+      if (args.includes('diff')) return { exitCode: 0, stdout: 'D\0force-app/main/default/classes/Gone.cls\0' };
+      return { exitCode: 128, stdout: '', stderr: 'fatal: not a tree object' };
+    });
+
+    await createProgram().parseAsync(['node', 'sfdt', 'manifest', '--destructive', 'manifest/destructiveChanges.xml']);
+
+    expect(process.exitCode).toBe(1);
+    expect(print.error).toHaveBeenCalledWith(expect.stringMatching(/git could not list the files of HEAD/));
+    expect(fs.writeFile).not.toHaveBeenCalled();
   });
 
   it('includes [pkgTarget] in print.header when --package is given', async () => {

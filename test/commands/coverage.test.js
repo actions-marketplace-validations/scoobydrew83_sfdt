@@ -4,11 +4,13 @@ import { Command } from 'commander';
 vi.mock('../../src/lib/config.js', () => ({ loadConfig: vi.fn() }));
 vi.mock('../../src/lib/org-query.js', () => ({ query: vi.fn() }));
 vi.mock('../../src/lib/exit-codes.js', () => ({ resolveExitCode: vi.fn(() => 1) }));
+vi.mock('../../src/lib/pr-summary.js', () => ({ saveSummarySnapshot: vi.fn() }));
 
 import { loadConfig } from '../../src/lib/config.js';
 import { query } from '../../src/lib/org-query.js';
 import { resolveExitCode } from '../../src/lib/exit-codes.js';
 import { registerCoverageCommand } from '../../src/commands/coverage.js';
+import { saveSummarySnapshot } from '../../src/lib/pr-summary.js';
 
 function createProgram() {
   const program = new Command();
@@ -26,7 +28,6 @@ beforeEach(() => {
   resolveExitCode.mockReturnValue(1);
 });
 
-// query() is called: 1) org-wide, 2) per-class aggregate.
 function wireCoverage({ orgRows, classRows = [] }) {
   query.mockResolvedValueOnce(orgRows).mockResolvedValueOnce(classRows);
 }
@@ -68,7 +69,6 @@ describe('coverage command', () => {
     expect(out.status).toBe(0);
     expect(out.result.orgWide).toBe(82);
     expect(out.result.belowThreshold).toBe(false);
-    // shapeClassCoverage sorts worst-first.
     expect(out.result.classes[0].name).toBe('BadClass');
     expect(out.result.classes[0].pct).toBeCloseTo(0.1);
     writeSpy.mockRestore();
@@ -93,7 +93,7 @@ describe('coverage command', () => {
 
     await createProgram().parseAsync(['node', 'sfdt', 'coverage', '--threshold', '90']);
 
-    expect(process.exitCode).toBe(1); // 80 < 90
+    expect(process.exitCode).toBe(1);
   });
 
   it('does not fail when org-wide coverage is unknown (no rows)', async () => {
@@ -121,5 +121,20 @@ describe('coverage command', () => {
     const out = JSON.parse(writeSpy.mock.calls.map((c) => c[0]).join(''));
     expect(out).toMatchObject({ status: 3, message: 'sf CLI not found' });
     writeSpy.mockRestore();
+  });
+
+  it('U057: saves the coverage result for `sfdt pr comment --type coverage`', async () => {
+    wireCoverage({
+      orgRows: [{ PercentCovered: 80 }],
+      classRows: [{ ApexClassOrTrigger: { Name: 'A' }, NumLinesCovered: 8, NumLinesUncovered: 2 }],
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await createProgram().parseAsync(['node', 'sfdt', 'coverage']);
+    log.mockRestore();
+    expect(saveSummarySnapshot).toHaveBeenCalledWith(
+      mockConfig,
+      'coverage',
+      expect.objectContaining({ org: 'dev-org', threshold: 75, orgWide: 80, belowThreshold: false }),
+    );
   });
 });

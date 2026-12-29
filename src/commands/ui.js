@@ -1,6 +1,9 @@
 import { readFileSync } from 'fs';
+import os from 'os';
+import crypto from 'crypto';
+import fs from 'fs-extra';
 import path from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { loadConfig } from '../lib/config.js';
 import { print, printSplash } from '../lib/output.js';
 import { startGuiServer } from '../lib/gui-server/index.js';
@@ -24,7 +27,6 @@ export function registerUiCommand(program) {
       try {
         config = await loadConfig();
       } catch {
-        // Allow running ui without an sfdt project (shows empty data)
         config = { _projectRoot: process.cwd() };
       }
 
@@ -43,29 +45,37 @@ export function registerUiCommand(program) {
         return;
       }
 
-      // The dashboard authenticates with a one-time launch token generated fresh
-      // on every start. The browser must load the *tokened* URL — opening the
-      // bare http://localhost:<port> (a bookmark, history, or a tab left over
-      // from a previous launch) sends no/stale token and 401s on /api/csrf-token.
-      // So print the full tokened URL, not the bare host, to keep a working,
-      // copy-pasteable link available even when auto-open misfires.
+      // GUARD(test: test/commands/ui.test.js::prints the launch URL with the auth token so it is copy-pasteable): bare URL gives a 401
       const url = `http://localhost:${port}?token=${server.launchToken}`;
       print.success(`Dashboard running at ${url}`);
       print.info('Open the URL above — it includes a one-time auth token (regenerated each launch).');
       print.info('Press Ctrl+C to stop.');
 
-      // Open browser unless suppressed
+      // GUARD(test: test/commands/ui.test.js::never passes the launch token to open): token in argv is readable by other users
       if (options.open !== false) {
+        let stub;
         try {
           const { default: open } = await import('open');
-          await open(url);
+          stub = path.join(os.tmpdir(), `sfdt-launch-${crypto.randomBytes(8).toString('hex')}.html`);
+          await fs.writeFile(
+            stub,
+            `<!doctype html><meta charset="utf-8"><title>Opening sfdt…</title>` +
+              `<meta http-equiv="refresh" content="0;url=${url}">` +
+              `<p>Opening <a href="${url}">the sfdt dashboard</a>…</p>`,
+            { mode: 0o600 },
+          );
+          // GUARD(test: test/commands/ui.test.js::an encoded file URL, not a joined string): string-built file URL is malformed on Windows
+          await open(pathToFileURL(stub).href);
         } catch {
-          // `open` is optional — non-fatal if unavailable
           print.info(`Open ${url} in your browser.`);
+        } finally {
+          if (stub) {
+            // GUARD(test: test/commands/ui.test.js::keeps the stub until the browser has had time to read it, then removes it): deleting the stub at once breaks the browser redirect
+            setTimeout(() => { fs.remove(stub).catch(() => {}); }, 15_000).unref?.();
+          }
         }
       }
 
-      // Keep the process alive until Ctrl+C
       const shutdown = () => {
         server.close(async () => {
           await server.cleanup?.();

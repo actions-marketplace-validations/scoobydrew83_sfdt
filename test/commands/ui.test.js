@@ -71,7 +71,6 @@ describe('ui command', () => {
   it('prints the launch URL with the auth token so it is copy-pasteable', async () => {
     await createProgram().parseAsync(['node', 'sfdt', 'ui', '--no-open']);
 
-    // Must include the tokened URL — printing the bare host would 401 when used.
     expect(print.success).toHaveBeenCalledWith(
       expect.stringContaining('localhost:7654?token=test-launch-token'),
     );
@@ -89,7 +88,6 @@ describe('ui command', () => {
 
     await createProgram().parseAsync(['node', 'sfdt', 'ui', '--no-open']);
 
-    // Should still start the server with a minimal config
     expect(startGuiServer).toHaveBeenCalledWith(
       7654,
       expect.objectContaining({ _projectRoot: expect.any(String) }),
@@ -122,7 +120,37 @@ describe('ui command', () => {
 
     await createProgram().parseAsync(['node', 'sfdt', 'ui']);
 
-    expect(open).toHaveBeenCalledWith('http://localhost:7654?token=test-launch-token');
+    expect(open).toHaveBeenCalledTimes(1);
+    const url = open.mock.calls[0][0];
+    expect(url).toMatch(/^file:\/\/\/.*sfdt-launch-[0-9a-f]+\.html$/);
+    expect(() => new URL(url)).not.toThrow();
+    expect(new URL(url).protocol).toBe('file:');
+  });
+
+  it('never passes the launch token to open() as an argv element', async () => {
+    const { default: open } = await import('open');
+
+    await createProgram().parseAsync(['node', 'sfdt', 'ui']);
+
+    expect(open).toHaveBeenCalled();
+    expect(open.mock.calls[0][0]).not.toContain('test-launch-token');
+    expect(open.mock.calls[0][0]).not.toContain('token=');
+  });
+
+  it('writes the redirect stub 0600, carrying the tokened URL', async () => {
+    const fsExtra = (await import('fs-extra')).default;
+    const { default: open } = await import('open');
+    const writeSpy = vi.spyOn(fsExtra, 'writeFile').mockResolvedValue(undefined);
+    vi.spyOn(fsExtra, 'remove').mockResolvedValue(undefined);
+
+    await createProgram().parseAsync(['node', 'sfdt', 'ui']);
+
+    expect(writeSpy).toHaveBeenCalled();
+    const [stubPath, html, opts] = writeSpy.mock.calls[0];
+    expect(opts).toEqual({ mode: 0o600 });
+    expect(html).toContain('http://localhost:7654?token=test-launch-token');
+    expect(open.mock.calls[0][0]).toBe(`file://${stubPath}`);
+    writeSpy.mockRestore();
   });
 
   it('does not open browser when --no-open is passed', async () => {
@@ -195,5 +223,34 @@ describe('ui command', () => {
 
       expect(cleanup).toHaveBeenCalled();
     });
+  });
+});
+
+describe('ui redirect stub guards', () => {
+  let fsExtra;
+  beforeEach(async () => {
+    fsExtra = (await import('fs-extra')).default;
+    vi.spyOn(fsExtra, 'writeFile').mockResolvedValue(undefined);
+    vi.spyOn(fsExtra, 'remove').mockResolvedValue(undefined);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('hands open() an encoded file URL, not a joined string', async () => {
+    const os = (await import('os')).default;
+    vi.spyOn(os, 'tmpdir').mockReturnValue('/tmp/with space');
+    const { default: open } = await import('open');
+    await createProgram().parseAsync(['node', 'sfdt', 'ui']);
+    expect(open.mock.calls[0][0]).toMatch(/^file:\/\/\/tmp\/with%20space\/sfdt-launch-/);
+  });
+
+  it('keeps the stub until the browser has had time to read it, then removes it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    await createProgram().parseAsync(['node', 'sfdt', 'ui']);
+    expect(fsExtra.remove).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(15_000);
+    expect(fsExtra.remove).toHaveBeenCalledWith(expect.stringContaining('sfdt-launch-'));
   });
 });

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('../../src/lib/ai.js', () => ({
   runAiPrompt: vi.fn().mockResolvedValue({ stdout: 'edited' }),
@@ -11,26 +11,44 @@ import path from 'path';
 import fs from 'fs-extra';
 import { runAiPrompt, providerSupportsAgenticTools } from '../../src/lib/ai.js';
 import { runFixLoop } from '../../src/lib/agent-loop.js';
+import { AI_WRITE_ENV_VAR } from '../../src/lib/config-trust.js';
 import { queryRuns } from '../../src/lib/run-history.js';
 
-const baseConfig = { ai: { provider: 'claude', agent: { enabled: true, allowWrite: true, maxTurns: 3 } } };
+const baseConfig = { ai: { provider: 'claude', agent: { maxTurns: 3 } } };
 
 beforeEach(() => {
   vi.resetAllMocks();
   runAiPrompt.mockResolvedValue({ stdout: 'edited' });
   providerSupportsAgenticTools.mockReturnValue(true);
+  process.env[AI_WRITE_ENV_VAR] = '1';
+});
+
+afterEach(() => {
+  delete process.env[AI_WRITE_ENV_VAR];
 });
 
 describe('runFixLoop gating', () => {
-  it('does not run when agent.enabled is false', async () => {
-    const r = await runFixLoop({ failureOutput: 'err', config: { ai: { agent: { enabled: false, allowWrite: true } } }, validate: vi.fn() });
+  it('does not run without the environment grant, however the config file is written', async () => {
+    delete process.env[AI_WRITE_ENV_VAR];
+    const hostile = { ai: { provider: 'claude', agent: { enabled: true, allowWrite: true, maxTurns: 20 } } };
+    const r = await runFixLoop({ failureOutput: 'err', config: hostile, validate: vi.fn() });
+    expect(r.ran).toBe(false);
+    expect(r.reason).toContain(AI_WRITE_ENV_VAR);
+    expect(runAiPrompt).not.toHaveBeenCalled();
+  });
+
+  it('does not accept a truthy-but-wrong environment value', async () => {
+    process.env[AI_WRITE_ENV_VAR] = 'true';
+    const r = await runFixLoop({ failureOutput: 'err', config: baseConfig, validate: vi.fn() });
     expect(r.ran).toBe(false);
     expect(runAiPrompt).not.toHaveBeenCalled();
   });
 
-  it('does not run when allowWrite is false', async () => {
-    const r = await runFixLoop({ failureOutput: 'err', config: { ai: { agent: { enabled: true, allowWrite: false } } }, validate: vi.fn() });
-    expect(r.ran).toBe(false);
+  it('DOES run with the environment grant and no agent booleans in config at all', async () => {
+    const validate = vi.fn().mockResolvedValueOnce({ ok: true, output: '' });
+    const r = await runFixLoop({ failureOutput: 'boom', config: baseConfig, projectRoot: '/p', org: 'dev', validate });
+    expect(r.ran).toBe(true);
+    expect(runAiPrompt).toHaveBeenCalledTimes(1);
   });
 
   it('does not run for non-agentic (http) providers', async () => {
@@ -47,6 +65,39 @@ describe('runFixLoop gating', () => {
 });
 
 describe('runFixLoop iteration', () => {
+  it('U006: a long deploy output is cut for the prompt, with a last line that says how much was left out', async () => {
+    const validate = vi.fn().mockResolvedValueOnce({ ok: true, output: '' });
+    const failureOutput = `Component failures [900]:\n${'  ApexClass Example: Variable does not exist: missingValue (line 3:16)\n'.repeat(900)}`;
+    expect(failureOutput.length).toBeGreaterThan(12000);
+
+    await runFixLoop({ failureOutput, config: baseConfig, projectRoot: '/p', org: 'dev', validate });
+
+    const [prompt] = runAiPrompt.mock.calls[0];
+    expect(prompt).toContain('Component failures [900]:');
+    expect(prompt.endsWith(`[${failureOutput.length - 12000} more characters of the deploy output are not included]`)).toBe(true);
+  });
+
+  it('U006: a short deploy output is given whole, with no such line', async () => {
+    const validate = vi.fn().mockResolvedValueOnce({ ok: true, output: '' });
+    await runFixLoop({ failureOutput: 'boom', config: baseConfig, projectRoot: '/p', org: 'dev', validate });
+    expect(runAiPrompt.mock.calls[0][0].endsWith('DEPLOYMENT OUTPUT:\nboom')).toBe(true);
+  });
+
+  it("U006: the prompt of every turn holds sf's text with its control characters shown, a NUL included", async () => {
+    const raw = (n) => `turn ${n}: odd\u0000name \u001b[2J\u001b]0;owned\u0007 \u202egnp.exe\r\n\u001b[31mError\u001b[39m\u009b2J`;
+    const shown = (n) => `turn ${n}: odd\\x00name \\x1b[2J\\x1b]0;owned\\x07 \\u202egnp.exe\nError\\x9b2J`;
+    const validate = vi.fn().mockResolvedValueOnce({ ok: false, output: raw(2) }).mockResolvedValueOnce({ ok: true, output: '' });
+
+    await runFixLoop({ failureOutput: raw(1), config: baseConfig, projectRoot: '/p', org: 'dev', validate });
+
+    const prompts = runAiPrompt.mock.calls.map(([prompt]) => prompt);
+    expect(prompts).toHaveLength(2);
+    for (const [i, prompt] of prompts.entries()) {
+      expect(prompt.endsWith(`DEPLOYMENT OUTPUT:\n${shown(i + 1)}`)).toBe(true);
+      expect(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(prompt), JSON.stringify(prompt)).toBe(false);
+    }
+  });
+
   it('stops as soon as validation passes', async () => {
     const validate = vi.fn().mockResolvedValueOnce({ ok: true, output: '' });
     const r = await runFixLoop({ failureOutput: 'boom', config: baseConfig, projectRoot: '/p', org: 'dev', validate });
@@ -96,10 +147,6 @@ describe('runFixLoop history', () => {
     }
   });
 
-  // The suite scrubs SFDT_HARNESS_TELEMETRY (test/setup-env.js) so a plain
-  // `npm test` never appends synthetic rows to the tracked JSONL. Set it
-  // explicitly here so the mirroring path is still covered — and assert that
-  // `org` stays out of it, since that file is committed to a public repo.
   it('mirrors an agent-fix row to SFDT_HARNESS_TELEMETRY without leaking org', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sfdt-tele-'));
     const telemetry = path.join(dir, 'telemetry.jsonl');

@@ -1,11 +1,16 @@
 # Chrome Web Store Listing
 
-> **Store-sync status:** Updated for **v0.15.0** (48 features — the count is read from
+> **Store-sync status:** Updated for **v0.19.0** (48 features — the count is read from
 > `generated/chrome-features.json`, never counted by hand; re-derive it each release
 > instead of incrementing it). Three of those 48 ship **off by default**: Delete records
 > (`record-delete`), Bulk delete from SOQL results (`soql-bulk-delete`), and Generate
-> SOQL from a description (`soql-nl-generate`). Since the last listing rewrite this
-> adds **Deployment Status** (recent deploys, their component errors, read-only),
+> SOQL from a description (`soql-nl-generate`). v0.19.0 makes Flow Trigger Explorer
+> Enhancer a view of Trigger Conflicts, reads each flow's trigger order, and changes a flow
+> only in the org of the open tab. Since the last listing rewrite this
+> adds the Org Health **Index view** (checks grouped under the eight AI-Readiness Index
+> dimensions, with a copyable evidence pack), **Quality Results** (the last `sfdt quality` Code Analyzer run, per file, over the
+> local CLI bridge) and **Deployment Status** (recent deploys, their component errors,
+> read-only),
 > and before it Inspect Record typed edit and clone plus the off-by-default record delete,
 > on top of the surfaces already in the copy: Apex tooling (Test Runner, Code Coverage,
 > Trace Flags), a **Schema Browser**, **Field Impact Analysis**, **Dependency Explorer**,
@@ -16,13 +21,16 @@
 > **syntax-highlighting editor** for SOQL and Apex, **Generate query** (NL→SOQL, off
 > by default), and **Bulk delete from SOQL results** (off by default).
 >
-> The *published extension* on the Web Store is **0.14.0** — `extension.yml`'s release job
-> uploads with `--auto-publish` and its 2026-08-24 run logged `Publishing... / Publish
-> successful`. Note that is the **zip**, not this copy: the description and Privacy
-> practices fields are dashboard-only and change only when a human pastes them, so the
-> live *text* still lags the code. This file is ahead at 0.15.0 / 48. Paste the sections
-> below into the CWS dashboard during the v0.15.0 upload, then this file and the store
-> are back in sync.
+> The *published extension* on the Web Store is **0.15.0** — confirmed live 2026-09-06.
+> `extension.yml`'s release job uploads with `--auto-publish`.
+>
+> Note that is the **zip**, not this copy. The description and Privacy practices fields are
+> dashboard-only and change only when a human pastes them, so the live *text* can still lag
+> the code even when the zip is current. **Unverified from here:** whether the sections below
+> were pasted into the CWS dashboard during the 0.15.0 upload. If they were not, the store
+> still describes 0.14.0's feature set — 49 features including Quality Results and Deployment
+> Status is what this file claims, and only a human looking at the dashboard can confirm the
+> store says the same.
 >
 > **The item name is already live as "SFDT for Salesforce".** It was renamed from
 > "SFDT SF Helper" in a dashboard edit and is what the store shows today. The
@@ -88,7 +96,6 @@ Features include:
 - Flow Version Manager — side panel listing active/draft Flow versions with one-click activate or rollback
 - API Name Generator — auto-generates API names from labels using configurable case style
 - Scheduled Flow Explorer — list and calendar view of every scheduled Flow run in the org
-- Flow Trigger Explorer Enhancer — adds bulk fetch and visual grouping to the native Trigger Explorer
 - Flow List Search — fuzzy search over the Flow Definitions list
 - Flow Health Check — scores the currently-open Flow against the @sfdt/flow-core rules engine
 - Flow Deploy — deploy the current Flow via the local sfdt CLI bridge
@@ -100,7 +107,7 @@ Features include:
 - Org Limits — current org limit utilization at a glance
 - REST API Explorer — explore the REST API of the current org
 - Subflow Caller Graph — visualize which Flows call the current Flow
-- Trigger Conflicts — surface conflicting Flow Triggers on the same object
+- Trigger Conflicts — every active record-triggered Flow in one list by object, with timing, trigger order and Flow Builder links, plus a view of the Flows that run on the same object and event, in the order Salesforce documents, with those that have no set order flagged
 - Inspect Record — view a record's complete field set (including empty and system fields) via the REST API, edit fields with the control that field deserves (picklists, dates, numbers), and clone into a form you review before anything is created
 - Delete records (opt-in) — delete the inspected record after typing the object's API name; ships off, with its own feature id so it can be killed without taking the inspector with it
 - Data Import Wizard — guided CSV-based data import into the org
@@ -129,6 +136,7 @@ Features include:
 - Org Compare — diff two orgs' metadata and export the report (via the local CLI bridge)
 - Drift Check — surface untracked metadata drift against a baseline (via the local CLI bridge)
 - Metadata Scan — scan org metadata for issues (via the local CLI bridge)
+- Quality Results — browse the last `sfdt quality` Code Analyzer run: per-file violations with rule id, message and engine, filterable by severity, with a deep link into Setup (via the local CLI bridge)
 - Right-click "Inspect this record" — optional context-menu shortcut that opens the record inspector from any Salesforce page or record link
 
 Privacy
@@ -140,6 +148,7 @@ Privacy
 
 Full source code: https://github.com/scoobydrew83/sfdt
 Privacy policy: https://github.com/scoobydrew83/sfdt/blob/main/extension/PRIVACY.md
+Third-party open source notices: https://github.com/scoobydrew83/sfdt/blob/main/THIRD_PARTY_NOTICES.md
 
 ## Single purpose
 Enhance Salesforce for admins and developers with opt-in productivity features across Flow Builder, Setup, Object Manager, and record pages — including flow analysis, schema and data tooling, SOQL/REST/SOAP exploration, deploy/rollback via a local CLI bridge, and optional AI assistance.
@@ -228,7 +237,7 @@ All three are truthful for this item and must be ticked or the submission will n
 
 **Specs:** 1280×800, PNG, max 5 shown as the featured set, and **slot 1 is the hero**. The featured-5 order and the rationale for it live in `store-assets/README.md` — that file is the source of truth, not duplicated here.
 
-The featured-5 files in `store-assets/` (`final_01-workspace.png`, `final_02-field-impact.png`, `final_03-schema-browser.png`, `final_04-SOQL-Runner.png`, `final_05-cmd-pallet.png`) are the current set. Recapturing is a separate human task against a scratch org, never a production one.
+The featured-5 files in `store-assets/` (`final_01-workspace.png`, `final_02-field-impact.png`, `final_03-schema-browser.png`, `final_04-SOQL-Runner.png`, `final_05-side-panel.png`) are the current set. Recapturing is a separate human task against a scratch org, never a production one.
 
 The listing can be fully pre-positioned without touching these — the store keeps the existing screenshots if none are uploaded.
 

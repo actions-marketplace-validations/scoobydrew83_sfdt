@@ -55,6 +55,8 @@ Notes:
 - Notification channel secrets are likewise referenced by env-var name (`webhookUrlEnv`, `headersEnv`, SMTP `*Env`). The legacy `notifications.slack.webhookUrl` shape still works for back-compat.
 - `headersEnv` authenticates a webhook channel: `{"X-Auth-Token": "MY_TOKEN_VAR"}` maps a header name to the **name** of the env var holding its value. It overrides a literal `headers` entry of the same name, and a named-but-unset variable fails that channel with an error naming it instead of sending unauthenticated.
 - The full shape (including `audit`, `monitoring`, `docs`, and `deployment.smart` blocks) lives in `src/templates/sfdt.config.json` — the canonical source of truth for keys and defaults.
+- **`config.json` is committed, so it is untrusted input.** `loadConfig()` refuses settings by capability and says what it refused: privilege keys (`ai.agent.enabled`/`allowWrite`, both now inert), destinations (a non-loopback `ai.baseURL`, a channel's literal `webhookUrl`/`url`), and any path key — `logDir`, `manifestDir`, `docs.outputDir`, `monitoring.backupDir`, `data.dir`, `scratch.definitionFile`, `deployment.smart.noOverwriteManifest`, … — whose value is absolute or escapes the project root. `SFDT_ALLOW_UNSAFE_CONFIG=1` opts a shell back in. Prefer the `*Env` forms: they are never refused, because the value comes from your shell rather than the repo.
+- **The write-capable AI auto-fix loop is granted by `SFDT_ALLOW_AI_WRITE=1`, not by config.** `ai.agent.enabled`/`allowWrite` are accepted by the schema for backward compatibility and ignored. `.sfdt/prompts.json` overrides are likewise ignored unless `SFDT_ALLOW_UNSAFE_CONFIG=1` — a prompt is the instruction text sent to your AI provider, and that file ships with the clone.
 
 **Required keys** (validated at load): `defaultOrg`, `features`. Config is validated by AJV against `src/lib/config-schema.json` with `additionalProperties: false` — an unknown key fails `validateConfig()` at load time.
 
@@ -149,7 +151,6 @@ These are injected by `loadConfig()` and available to commands:
 | `SFDT_TEST_CLASSES` | `config.testConfig.testClasses` | (comma-separated) |
 | `SFDT_APEX_CLASSES` | `config.testConfig.apexClasses` | (comma-separated) |
 | `SFDT_NON_INTERACTIVE` | detected from `stdin` TTY or `options.interactive` | `'true'` when non-interactive |
-| `SFDT_PACKAGE_DIRS` | `config.packageDirectories` | JSON array of all package paths |
 | `SFDT_MANIFEST_LAYOUT` | `config.manifestLayout` | `'flat'` (`'flat'` or `'subpath'`) |
 | `SFDT_CHANGELOG_DIR` | `config.changelogDir` | `'changelogs'` |
 | `SFDT_PARALLEL_DELAY` | `config.testConfig.parallelDelay` | script default `1` (seconds between parallel batches; exported env wins) |
@@ -163,8 +164,6 @@ Set by individual commands via `env:` option in `runScript()` calls — not part
 |----------|--------|-------|
 | `SFDT_TARGET_ORG` | rollback, smoke, drift, gui-server | `--org` option or `config.defaultOrg` |
 | `SFDT_PREFLIGHT_STRICT` | preflight | `'true'` when `--strict` is passed |
-| `SFDT_PACKAGE_TARGET` | manifest, release, changelog | `'all'` or a specific package name |
-| `SFDT_RELEASE_NAME` | release, manifest | Full release label (semver, free-form, or date) |
 | `SFDT_CHANGELOG_FILE` | release, changelog | Resolved changelog file path |
 | `SFDT_DEPLOY_SOURCE_DIR` | deploy | Source directory path for folder-mode deploys; empty string for manifest-mode |
 | `SFDT_SMOKE_TESTS` | smoke | Comma-joined `config.smokeTests.testClasses` |

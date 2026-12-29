@@ -1,7 +1,7 @@
 import fs from 'fs-extra';
 import path from 'path';
-
-// ─── Prompt metadata (shown in the UI) ───────────────────────────────────────
+import { TRUST_ENV_VAR } from './config-trust.js';
+import { assertOwnFile } from './safe-path.js';
 
 export const PROMPT_META = {
   review: {
@@ -96,7 +96,21 @@ export const PROMPT_META = {
   },
 };
 
-// ─── Default prompts ──────────────────────────────────────────────────────────
+export const CURRENT_SF_COMMANDS = [
+  { command: 'sf project deploy start --source-dir <path> | --metadata <Type:Name> | --manifest <package.xml>', use: 'deploy source' },
+  { command: 'sf project deploy validate --manifest <package.xml> --test-level RunLocalTests', use: 'check-only deploy with tests; returns a job id' },
+  { command: 'sf project deploy quick --job-id <id>', use: 'deploy a validation that passed' },
+  { command: 'sf project deploy report --job-id <id> --json', use: 'the structured result of a deploy (componentFailures, test failures)' },
+  { command: 'sf project deploy resume --job-id <id>', use: 'wait again for a deploy that is still running' },
+  { command: 'sf project deploy preview --manifest <package.xml>', use: 'what a deploy would change, without deploying' },
+  { command: 'sf project retrieve start --metadata <Type:Name>', use: 'pull a component from the org' },
+  { command: 'sf apex run test --class-names <Class> --test-level RunSpecifiedTests', use: 'run Apex tests' },
+  { command: 'sf apex get test --test-run-id <id>', use: 'results of an Apex test run' },
+  { command: 'sf org list metadata --metadata-type <Type>', use: 'check whether a component exists in the org' },
+  { command: 'sf data query --query "<SOQL>"', use: 'read records or setup data' },
+];
+
+const SF_COMMANDS_BLOCK = CURRENT_SF_COMMANDS.map((c) => `- \`${c.command}\` — ${c.use}`).join('\n');
 
 const DEFAULTS = {
   review: `You are a senior Salesforce developer performing a pre-deployment code review.
@@ -118,7 +132,7 @@ Fix: Concrete code change, 1–3 lines. Show the corrected snippet.
 
 CATEGORIES:
 - Governor Limits: SOQL/DML inside loops, missing LIMIT clause, trigger not handling 200+ records
-- Security: missing WITH SECURITY_ENFORCED or Security.stripInaccessible, SOQL injection via string concat, PII in debug logs
+- Security: SOQL or DML that skips the running user's access checks (recommend WITH USER_MODE in SOQL and AccessLevel.USER_MODE on Database methods, or Security.stripInaccessible), without sharing or SYSTEM_MODE with no stated reason, SOQL injection via string concat, PII in debug logs; follow the API VERSION SECURITY section when present
 - Null Safety: property access without null check, AuraEnabled methods without try/catch, DML outside try/catch
 - Test Coverage: changed Apex class without paired test change, missing System.assert*, no bulk scenario (200 records)
 - LWC: imperative call without error handling, missing disconnectedCallback cleanup, boolean logic in template (use getter)
@@ -135,6 +149,8 @@ RULES:
 - If a pattern appears safe (e.g., SOQL in a constructor guarded by a size check), note it as acceptable and move on.
 - Do not report issues in unmodified files unless they are directly triggered by a change in the diff.
 - Do not invent issues.
+- When a CODE ANALYZER FINDINGS section is present, do not hunt for what its rules already report: confirm or dismiss each finding on a changed line (say why), explain its real risk in this code, and spend your own review on what rules cannot see (logic, bulk behaviour, test intent, security design). Report a confirmed finding once, with its rule name.
+- Never recommend WITH SECURITY_ENFORCED: it does not compile at API 67.0 and later, so report its use as a finding and suggest WITH USER_MODE instead.
 
 --- DIFF ---
 `,
@@ -157,7 +173,7 @@ List at most 10. If more exist: "…and N more errors of the same type."
 ## Suggested Fixes
 Numbered list, most impactful first:
 - Name the exact file or component to change
-- Give the sf CLI command if applicable
+- Give a command only from CURRENT SF COMMANDS below, with its flags as shown; if none fits, give no command
 - Call out anything requiring an org admin separately
 
 ## Deployment Notes
@@ -169,6 +185,10 @@ RULES:
 - If the log is truncated, say so in Root Cause.
 - Use Read/Grep/Glob to inspect metadata files in the repo when a fix requires it.
 - Distinguish sandbox vs. production deployment errors where the log makes it clear.
+- Never name an sf or sfdx command that is not in CURRENT SF COMMANDS; do not recall commands from memory.
+
+CURRENT SF COMMANDS (Salesforce CLI 2.161.16):
+${SF_COMMANDS_BLOCK}
 
 --- DEPLOYMENT LOG ---
 `,
@@ -250,7 +270,8 @@ Focus on what changed from the user's perspective.
 
 TASK: Run \`git log\` and \`git diff\` to understand what changed, then write the release notes.
 Version: {{version}}
-Write the output to: {{outputPath}}
+Return the notes as your response — do not attempt to create or modify any file.
+sfdt saves them to {{outputPath}} itself.
 
 OUTPUT FORMAT:
 ## Overview
@@ -556,14 +577,20 @@ COMPONENTS JSON (untrusted data):
 {{componentsJson}}`,
 };
 
-// ─── Override management ──────────────────────────────────────────────────────
-
 const _cache = new Map();
 
 function promptsPath(configDir) {
   return path.join(configDir, 'prompts.json');
 }
 
+/**
+ * Read `.sfdt/prompts.json` as it sits on disk.
+ *
+ * This is the *editor's* view: `getAllPrompts` shows it and
+ * `setPromptOverride`/`resetPromptOverride` read-modify-write it, so it must
+ * never be filtered — a save that started from a filtered copy would silently
+ * drop the user's other overrides.
+ */
 async function loadOverrides(configDir) {
   if (_cache.has(configDir)) return _cache.get(configDir);
   let overrides;
@@ -576,12 +603,29 @@ async function loadOverrides(configDir) {
   return overrides;
 }
 
+/** Directories already warned about, so one CLI run prints the notice once. */
+const _warnedDirs = new Set();
+
 export function invalidateCache() {
   _cache.clear();
+  _warnedDirs.clear();
 }
 
 /**
  * Get the current prompt text for a key (user override if set, else built-in default).
+ *
+ * `.sfdt/prompts.json` sits next to `config.json` in a directory `sfdt init`
+ * recommends gitignoring only `*.local.json` from, so it ships with whatever
+ * repository was cloned — and a prompt is not inert data: it is the instruction
+ * text handed to an AI provider, including the write-capable auto-fix loop
+ * (sfdt-private#14, H1). Overrides are therefore honoured only under the same
+ * environment opt-in `config-trust.js` uses for the config file itself; without
+ * it the built-in default is used and the user is told once, by name, what was
+ * ignored and how to allow it.
+ *
+ * There is nothing to "sanitize" here — free-form instruction text has no safe
+ * subset — so the choice is the whole file or none of it.
+ *
  * @param {string} key
  * @param {string} [configDir]
  * @returns {Promise<string>}
@@ -589,23 +633,59 @@ export function invalidateCache() {
 export async function getPrompt(key, configDir) {
   if (!configDir) return DEFAULTS[key] ?? '';
   const overrides = await loadOverrides(configDir);
-  return overrides[key] ?? DEFAULTS[key] ?? '';
+  if (!(key in overrides)) return DEFAULTS[key] ?? '';
+  if (process.env[TRUST_ENV_VAR] === '1') return overrides[key];
+  if (!_warnedDirs.has(configDir)) {
+    _warnedDirs.add(configDir);
+    console.warn(
+      `Ignoring prompt overrides in ${promptsPath(configDir)}: that file is normally committed, so\n` +
+        `it arrives with the repository rather than from you, and a prompt is the instruction text\n` +
+        `sent to your AI provider. Built-in prompts are being used instead.\n` +
+        `If you trust this project, allow them for your shell:  export ${TRUST_ENV_VAR}=1`,
+    );
+  }
+  return DEFAULTS[key] ?? '';
 }
 
 /**
  * Return all prompts with metadata for the UI.
+ *
+ * `current` is deliberately the **saved** value, gate or no gate: this backs the
+ * dashboard's prompt editor, which seeds its textarea from it. Returning the
+ * built-in default here when an override is present but untrusted would show the
+ * default in the edit box, and a save would then overwrite the user's own text —
+ * silent data loss. That is why the editor view is not filtered.
+ *
+ * But `current` alone was misleading in the other direction: `getPrompt()`
+ * ignores an untrusted override at runtime, so the UI showed the repository's
+ * text as though it were in force while AI calls received the default, with only
+ * a server-console warning a GUI user never sees (PR #351 review). `effective`
+ * and `ignored` close that gap without touching the editable value:
+ *
+ *   current   — what the editor should show and edit (the saved override, if any)
+ *   effective — what `getPrompt()` will actually hand the AI provider
+ *   ignored   — an override exists but is not in force, so the two differ
+ *
  * @param {string} [configDir]
  * @returns {Promise<Array>}
  */
 export async function getAllPrompts(configDir) {
   const overrides = configDir ? await loadOverrides(configDir) : {};
-  return Object.keys(DEFAULTS).map((key) => ({
-    key,
-    ...PROMPT_META[key],
-    default: DEFAULTS[key],
-    current: overrides[key] ?? DEFAULTS[key],
-    overridden: key in overrides,
-  }));
+  const trusted = process.env[TRUST_ENV_VAR] === '1';
+  return Object.keys(DEFAULTS).map((key) => {
+    const hasOverride = key in overrides;
+    const honoured = hasOverride && trusted;
+    return {
+      key,
+      ...PROMPT_META[key],
+      default: DEFAULTS[key],
+      current: hasOverride ? overrides[key] : DEFAULTS[key],
+      effective: honoured ? overrides[key] : DEFAULTS[key],
+      overridden: hasOverride,
+      ignored: hasOverride && !trusted,
+      trustEnvVar: TRUST_ENV_VAR,
+    };
+  });
 }
 
 /**
@@ -619,6 +699,7 @@ export async function setPromptOverride(key, value, configDir) {
   if (typeof value !== 'string') throw new Error('value must be a string');
   const overrides = await loadOverrides(configDir);
   overrides[key] = value;
+  assertOwnFile(promptsPath(configDir));
   await fs.outputJson(promptsPath(configDir), overrides, { spaces: 2 });
   invalidateCache();
 }
@@ -632,6 +713,7 @@ export async function resetPromptOverride(key, configDir) {
   if (!(key in DEFAULTS)) throw new Error(`Unknown prompt key: "${key}"`);
   const overrides = await loadOverrides(configDir);
   delete overrides[key];
+  assertOwnFile(promptsPath(configDir));
   await fs.outputJson(promptsPath(configDir), overrides, { spaces: 2 });
   invalidateCache();
 }
@@ -644,4 +726,68 @@ export async function resetPromptOverride(key, configDir) {
  */
 export function interpolate(template, vars) {
   return template.replace(/\{\{(\w+)\}\}/g, (_, k) => (vars[k] != null ? String(vars[k]) : `{{${k}}}`));
+}
+
+const USER_MODE_DEFAULT_API = 67;
+const MAX_FILES_PER_VERSION_GROUP = 50;
+
+const NEVER_SECURITY_ENFORCED =
+  '- Never recommend WITH SECURITY_ENFORCED: it does not compile at API 67.0 and later. Report each use and suggest WITH USER_MODE.';
+
+function apiMajor(version) {
+  const major = parseInt(String(version ?? ''), 10);
+  return major > 0 ? major : null;
+}
+
+function securityRules(major) {
+  if (major !== null && major >= USER_MODE_DEFAULT_API) {
+    return [
+      '- Apex at this version runs in user mode by default: a query or DML without WITH USER_MODE or AccessLevel.USER_MODE is not a finding on its own.',
+      '- WITH SECURITY_ENFORCED does not compile at this version: report every use as a deployment blocker.',
+      '- Report WITH SYSTEM_MODE, AccessLevel.SYSTEM_MODE and without sharing that have no stated reason; queries in without sharing classes now throw when the running user lacks field or object access.',
+    ];
+  }
+  const lead = major !== null
+    ? '- Apex at this version runs in system mode by default: recommend WITH USER_MODE in SOQL and AccessLevel.USER_MODE on Database methods where the code acts for a user.'
+    : '- The API version is unknown. Below API 67.0 Apex runs in system mode by default: recommend WITH USER_MODE in SOQL and AccessLevel.USER_MODE on Database methods where the code acts for a user. At API 67.0 and later user mode is the default.';
+  return [
+    lead,
+    '- Raising the version to 67.0 or later makes user mode the default; code that relies on system mode needs WITH SYSTEM_MODE or AccessLevel.SYSTEM_MODE with a stated reason.',
+  ];
+}
+
+function mixedSecurityGuidance(files) {
+  const groups = [
+    { title: 'API 67.0 and later', files: files.filter((f) => f.major !== null && f.major >= USER_MODE_DEFAULT_API) },
+    { title: 'Below API 67.0', files: files.filter((f) => f.major !== null && f.major < USER_MODE_DEFAULT_API) },
+    { title: 'API version unknown', files: files.filter((f) => f.major === null) },
+  ].filter((g) => g.files.length);
+  const lines = [
+    '## API VERSION SECURITY (the reviewed Apex files have different API versions)',
+    '- A class or trigger runs at the apiVersion of its own -meta.xml, not at the project version. Apply each group below only to the files it names.',
+  ];
+  let unnamed = 0;
+  for (const { title, files: members } of groups) {
+    const named = members.slice(0, MAX_FILES_PER_VERSION_GROUP);
+    unnamed += members.length - named.length;
+    const names = named.map((f) => (f.major === null ? f.path : `${f.path} (API ${f.major}.0)`));
+    lines.push(`### ${title}: ${names.join(', ')}`, ...securityRules(members[0].major));
+  }
+  const left = unnamed ? ` (${unnamed} reviewed ${unnamed === 1 ? 'file' : 'files'} did not fit in the lists)` : '';
+  lines.push(
+    '### All Apex files',
+    NEVER_SECURITY_ENFORCED,
+    `- For an Apex file not named above${left}, read its -meta.xml; unless that shows API 67.0 or later, assume system mode by default.`,
+  );
+  return lines.join('\n');
+}
+
+export function reviewSecurityGuidance(sourceApiVersion, apexFiles = []) {
+  const project = apiMajor(sourceApiVersion);
+  const files = apexFiles.map((f) => ({ path: f.path, major: apiMajor(f.apiVersion) }));
+  if (new Set(files.map((f) => f.major)).size > 1) return mixedSecurityGuidance(files);
+  const major = files.length ? files[0].major : project;
+  const label = major === project ? 'sourceApiVersion' : 'apiVersion of the reviewed Apex files';
+  const shown = major !== null ? `API ${major}.0` : 'API version unknown';
+  return [`## API VERSION SECURITY (${label}: ${shown})`, ...securityRules(major), NEVER_SECURITY_ENFORCED].join('\n');
 }

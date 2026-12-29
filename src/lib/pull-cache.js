@@ -1,4 +1,3 @@
-// node:sqlite (DatabaseSync) is experimental/stability-1 in Node 22.x — watch Node release notes for API changes.
 import { DatabaseSync } from 'node:sqlite';
 import path from 'path';
 import fs from 'fs-extra';
@@ -16,24 +15,50 @@ const SCHEMA = `
   );
 `;
 
-// Convert ISO 8601 date string to milliseconds for reliable numeric comparison.
-// Returns 0 for null/undefined/invalid dates so they are treated as "oldest possible"
-// rather than NaN (which makes every comparison false, silently skipping changed detection).
+// GUARD(test: test/lib/pull-cache.test.js::a cached date that cannot be read counts as the oldest, so the component is): NaN makes every comparison false, so a change would be missed
 function toMs(dateStr) {
   if (!dateStr) return 0;
   const ms = new Date(dateStr).getTime();
   return isNaN(ms) ? 0 : ms;
 }
 
-export function initCache(cacheDir, orgAlias) {
-  fs.ensureDirSync(cacheDir);
-  // Sanitize orgAlias before using it as a filename component to prevent
-  // path traversal attacks (e.g. aliases containing "../" or other unsafe chars).
+export function cachePath(cacheDir, orgAlias) {
+  // GUARD(test: test/lib/pull-cache.test.js::an org alias cannot lead the cache file out of the cache folder): an alias could lead out of the cache folder
   const safeAlias = orgAlias.replace(/[^a-zA-Z0-9_\-\.]/g, '_');
-  const dbPath = path.join(cacheDir, `${safeAlias}.db`);
+  return path.join(cacheDir, `${safeAlias}.db`);
+}
+
+function refuseLinks(paths) {
+  for (const p of paths) {
+    if (fs.lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error(`Invalid cache path: symlinks are not allowed (${p})`);
+    }
+  }
+}
+
+function refuseLinkOutOfProject(configDir) {
+  if (!fs.lstatSync(configDir, { throwIfNoEntry: false })?.isSymbolicLink()) return;
+  const project = fs.realpathSync(path.dirname(configDir));
+  const real = fs.existsSync(configDir) ? fs.realpathSync(configDir) : '';
+  if (!real.startsWith(project + path.sep)) throw new Error(`Invalid cache path: ${configDir} is a link that leads outside the project`);
+}
+
+export function initCache(cacheDir, orgAlias) {
+  const dbPath = cachePath(cacheDir, orgAlias);
+  // GUARD(test: test/lib/pull-cache.test.js::a linked cache folder or file is refused and what it points to is left alone): a committed link would make sfdt write into another database
+  refuseLinks([cacheDir, dbPath, ...['-journal', '-wal', '-shm'].map((suffix) => dbPath + suffix)]);
+  refuseLinkOutOfProject(path.dirname(cacheDir));
+  fs.ensureDirSync(cacheDir);
   const db = new DatabaseSync(dbPath);
   db.exec(SCHEMA);
+  migrate(db);
   return db;
+}
+
+function migrate(db) {
+  const cols = new Set(db.prepare('PRAGMA table_info(components)').all().map((c) => c.name));
+  if (!cols.has('last_modified_by_id')) db.exec('ALTER TABLE components ADD COLUMN last_modified_by_id TEXT');
+  if (!cols.has('last_modified_by_name')) db.exec('ALTER TABLE components ADD COLUMN last_modified_by_name TEXT');
 }
 
 export function getLastSync(db) {
@@ -56,7 +81,22 @@ export function getDelta(db, freshInventory) {
   return delta;
 }
 
-export function updateCache(db, freshInventory) {
+/**
+ * Record retrieved components in the cache.
+ *
+ * `retrieved` holds only what this pull retrieved (after a delta pull, the
+ * delta), so it is upserted and nothing else is touched: pruning against it
+ * would drop every unchanged component and make the next pull retrieve them all
+ * again. Rows are pruned only when `fullInventory` — the complete fresh listing
+ * of the org — is passed: a cached row of a type it lists, under a name it no
+ * longer lists, is a component the org no longer has. Types it does not list
+ * (not fetched, or not listable this time) are left alone.
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {Map<string, Map<string, string>>} retrieved  type → (name → lastModified)
+ * @param {{ fullInventory?: Map<string, Map<string, string>> }} [opts]
+ */
+export function updateCache(db, retrieved, { fullInventory = null } = {}) {
   const upsert = db.prepare(
     'INSERT OR REPLACE INTO components (type, name, last_modified) VALUES (?, ?, ?)',
   );
@@ -66,14 +106,15 @@ export function updateCache(db, freshInventory) {
   const setSync = db.prepare('INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)');
   db.exec('BEGIN');
   try {
-    for (const [type, members] of freshInventory) {
-      // Upsert every component present in the fresh inventory.
+    for (const [type, members] of retrieved) {
       for (const [name, lastModified] of members) {
         upsert.run(type, name, lastModified);
       }
-      // Prune any cached rows for this type whose names are no longer in the org.
-      const freshNames = JSON.stringify([...members.keys()]);
-      deleteStale.run(type, freshNames);
+    }
+    if (fullInventory) {
+      for (const [type, members] of fullInventory) {
+        deleteStale.run(type, JSON.stringify([...members.keys()]));
+      }
     }
     setSync.run('last_sync', new Date().toISOString());
     db.exec('COMMIT');
@@ -86,4 +127,72 @@ export function updateCache(db, freshInventory) {
 export function getCacheStatus(db, orgAlias) {
   const { count } = db.prepare('SELECT COUNT(*) as count FROM components').get();
   return { orgAlias, componentCount: count, lastSync: getLastSync(db) };
+}
+
+/**
+ * Recorded sync state for every member of one type, keyed by lower-cased
+ * member name (Salesforce names are case-insensitive, so a case difference
+ * between source and org must not hide a member).
+ *
+ * @returns {Map<string, {name: string, lastModified: string, lastModifiedById: string|null, lastModifiedByName: string|null}>}
+ */
+export function getRecordedMembers(db, type) {
+  const rows = db
+    .prepare('SELECT name, last_modified, last_modified_by_id, last_modified_by_name FROM components WHERE type = ?')
+    .all(type);
+  const out = new Map();
+  for (const r of rows) {
+    out.set(String(r.name).toLowerCase(), {
+      name: r.name,
+      lastModified: r.last_modified,
+      lastModifiedById: r.last_modified_by_id ?? null,
+      lastModifiedByName: r.last_modified_by_name ?? null,
+    });
+  }
+  return out;
+}
+
+/**
+ * Upsert the sync state of individual members. Unlike `updateCache`, this
+ * never prunes other members of the same type: a deploy only knows about the
+ * members it deployed.
+ *
+ * @param {Array<{type: string, name: string, lastModified: string, lastModifiedById?: string, lastModifiedByName?: string}>} rows
+ */
+export function recordMembers(db, rows, { metaKey = null } = {}) {
+  const drop = db.prepare('DELETE FROM components WHERE type = ? AND lower(name) = lower(?)');
+  const insert = db.prepare(
+    'INSERT INTO components (type, name, last_modified, last_modified_by_id, last_modified_by_name) VALUES (?, ?, ?, ?, ?)',
+  );
+  const setMeta = db.prepare('INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)');
+  db.exec('BEGIN');
+  try {
+    for (const r of rows) {
+      drop.run(r.type, r.name);
+      insert.run(r.type, r.name, r.lastModified, r.lastModifiedById ?? null, r.lastModifiedByName ?? null);
+    }
+    if (metaKey) setMeta.run(metaKey, new Date().toISOString());
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+/**
+ * Drop the sync state of individual members, so the next check treats them as
+ * having no record.
+ *
+ * @param {Array<{type: string, name: string}>} members
+ */
+export function forgetMembers(db, members) {
+  const drop = db.prepare('DELETE FROM components WHERE type = ? AND lower(name) = lower(?)');
+  db.exec('BEGIN');
+  try {
+    for (const m of members) drop.run(m.type, m.name);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 }

@@ -1,24 +1,13 @@
-// `sfdt feature-flags` — operator surface for the extension kill-switch.
-//
-// The extension reads .sfdt/feature-flags.json on every bridge ping. This
-// command lets you flip features off (or back on) without hand-editing
-// JSON, and provides the JSON output mode that scripts and CI can rely on.
-//
-// File shape:
-//   { "disabled": ["canvas-search", "flow-deploy"] }
-
 import fs from 'fs-extra';
 import path from 'path';
 import { getConfigDir } from '../lib/config.js';
 import { print, emitJson, emitJsonError } from '../lib/output.js';
 import { resolveExitCode } from '../lib/exit-codes.js';
+import { assertOwnFile } from '../lib/safe-path.js';
 
 const FILE_NAME = 'feature-flags.json';
 
-// Feature IDs in the extension manifest are kebab-case and bounded; the
-// regex matches the shape every legitimate feature uses and protects the
-// JSON file from being bloated by a pasted essay or polluted by control
-// characters that survive a downstream readFile.
+// GUARD(test: test/commands/feature-flags.test.js::rejects an invalid feature id): unbounded or control-character feature IDs
 const FEATURE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 function assertValidFeatureId(featureId) {
@@ -48,6 +37,7 @@ async function readFlags(file) {
 }
 
 async function writeFlags(file, flags) {
+  assertOwnFile(file);
   await fs.outputJson(file, flags, { spaces: 2 });
 }
 
@@ -164,6 +154,7 @@ export function registerFeatureFlagsCommand(program) {
         const file = flagsPath();
         const existed = await fs.pathExists(file);
         if (options.remove) {
+          assertOwnFile(file);
           if (existed) await fs.remove(file);
         } else {
           await writeFlags(file, { disabled: [] });

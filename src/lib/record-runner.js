@@ -5,6 +5,8 @@ import {
   mapSaveErrors,
 } from '@sfdt/flow-core';
 import { orgRest, restErrorMessage, restErrorDetails } from './org-rest.js';
+import { assertApiName } from './safe-path.js';
+import { defaultRestApiVersion } from './api-version-default.js';
 
 /**
  * Single-record read / edit / clone.
@@ -22,7 +24,7 @@ import { orgRest, restErrorMessage, restErrorDetails } from './org-rest.js';
  * unit-tested without an org.
  */
 
-const DEFAULT_API_VERSION = 'v62.0';
+const DEFAULT_API_VERSION = defaultRestApiVersion();
 
 /** Salesforce record Id shape check — 15 or 18 chars, not the null Id. */
 export function isRecordId(id) {
@@ -33,7 +35,8 @@ export function isRecordId(id) {
 }
 
 /**
- * `config.sourceApiVersion` as a REST path segment (`v62.0`), or the default.
+ * `config.sourceApiVersion` as a REST path segment (`v62.0`), or the
+ * api-version registry default.
  *
  * Exported because `events-runner.js` builds `/sobjects/<Event>__e/` paths too,
  * and two copies of this normalisation would eventually disagree about whether
@@ -83,9 +86,11 @@ export async function resolveSObject(orgAlias, recordId, config) {
 
 /** Describe an sObject, keeping the flags the editability model reads. */
 export async function describeForEdit(orgAlias, sobject, config) {
+  // GUARD(test: test/lib/record-runner.test.js::an object name with dot segments never reaches the org): dot segments in the name would reach the Tooling API
+  assertApiName(sobject, 'object');
   const data = await orgRest(
     orgAlias,
-    `/services/data/${apiVersion(config)}/sobjects/${sobject}/describe`,
+    `/services/data/${apiVersion(config)}/sobjects/${encodeURIComponent(sobject)}/describe`,
   );
   const fields = Array.isArray(data?.fields) ? data.fields : [];
   return { name: data?.name ?? sobject, label: data?.label ?? sobject, fields };
@@ -129,9 +134,10 @@ async function loadRecordContext(config, recordId, { org, sobject } = {}) {
   }
   const type = sobject ?? (await resolveSObject(org, recordId, config));
   if (!type) throw new Error(`Could not resolve an sObject for the key prefix "${recordId.slice(0, 3)}".`);
+  assertApiName(type, 'object');
 
   const describe = await describeForEdit(org, type, config);
-  const record = await orgRest(org, `/services/data/${apiVersion(config)}/sobjects/${type}/${recordId}`);
+  const record = await orgRest(org, `/services/data/${apiVersion(config)}/sobjects/${encodeURIComponent(type)}/${recordId}`);
   return { type, describe, record: record ?? {} };
 }
 
@@ -156,6 +162,17 @@ export async function getRecord(config, recordId, { org, sobject } = {}) {
 }
 
 /**
+ * The header `sf data update record` and `sf data create record` send for
+ * --skip-assignment-rules (plugin-data, CLI 2.148.3 and later): Salesforce
+ * then skips the active lead and case assignment rules on that write.
+ */
+export const SKIP_ASSIGNMENT_RULES_HEADERS = Object.freeze({ 'Sforce-Auto-Assign': 'FALSE' });
+
+function writeHeaders(skipAssignmentRules) {
+  return skipAssignmentRules ? { ...SKIP_ASSIGNMENT_RULES_HEADERS } : undefined;
+}
+
+/**
  * Apply `--set` values to a record.
  *
  * The PATCH body comes from flow-core's buildDirtyDiff, which is what makes a
@@ -164,11 +181,12 @@ export async function getRecord(config, recordId, { org, sobject } = {}) {
  * from the GET payload, so a field hidden by field-level security can never be
  * PATCHed to null over a value the user was never allowed to see.
  */
-export async function editRecord(config, recordId, values, { org, sobject, dryRun = false } = {}) {
+export async function editRecord(config, recordId, values, { org, sobject, dryRun = false, skipAssignmentRules = false } = {}) {
+  const headers = writeHeaders(skipAssignmentRules);
   const { type, describe, record } = await loadRecordContext(config, recordId, { org, sobject });
   const current = { sobject: type, record };
 
-  // Refuse locally, by name, before anything reaches the org.
+  // GUARD(test: test/lib/record-runner.test.js::refuses a non-editable field locally, naming the reason, without calling the org): the refusal names the field before anything reaches the org
   const refused = [];
   for (const name of Object.keys(values)) {
     const field = describe.fields.find((f) => f.name === name);
@@ -190,18 +208,20 @@ export async function editRecord(config, recordId, values, { org, sobject, dryRu
   if (changedFieldNames.length === 0) {
     return { id: recordId, sobject: current.sobject, org, outcome: 'no-op', changed: [], body: {} };
   }
-  // patchBody has a null prototype (flow-core builds it with Object.create(null)
-  // so a field named __proto__ lands as a real own key). Serialise it, never
-  // coerce it to a string and never call hasOwnProperty on it.
+  // GUARD(test: test/lib/record-runner.test.js::the body is an ordinary object that can be turned into text): patchBody has no prototype, so turning it into text throws
   const body = JSON.parse(JSON.stringify(patchBody));
   if (dryRun) {
-    return { id: recordId, sobject: current.sobject, org, outcome: 'dry-run', changed: changedFieldNames, body };
+    return {
+      id: recordId, sobject: current.sobject, org, outcome: 'dry-run', changed: changedFieldNames, body,
+      ...(headers ? { headers } : {}),
+    };
   }
 
   try {
     await orgRest(org, `/services/data/${apiVersion(config)}/sobjects/${current.sobject}/${recordId}`, {
       method: 'PATCH',
       body,
+      ...(headers ? { headers } : {}),
     });
     return { id: recordId, sobject: current.sobject, org, outcome: 'saved', changed: changedFieldNames, body };
   } catch (err) {
@@ -229,7 +249,8 @@ export async function editRecord(config, recordId, values, { org, sobject, dryRu
  * the update one — so an org with Set Audit Fields can carry CreatedDate across
  * while an auto-number or formula is excluded, exactly as the browser does it.
  */
-export async function cloneRecord(config, recordId, values, { org, sobject, dryRun = false } = {}) {
+export async function cloneRecord(config, recordId, values, { org, sobject, dryRun = false, skipAssignmentRules = false } = {}) {
+  const headers = writeHeaders(skipAssignmentRules);
   const { type, describe, record } = await loadRecordContext(config, recordId, { org, sobject });
   const current = { sobject: type };
   const seeded = { ...record, ...values };
@@ -240,13 +261,17 @@ export async function cloneRecord(config, recordId, values, { org, sobject, dryR
     throw new Error(`Nothing to create — no field on ${current.sobject} is settable on insert with a value.`);
   }
   if (dryRun) {
-    return { source: recordId, sobject: current.sobject, org, outcome: 'dry-run', fields: includedFieldNames, body };
+    return {
+      source: recordId, sobject: current.sobject, org, outcome: 'dry-run', fields: includedFieldNames, body,
+      ...(headers ? { headers } : {}),
+    };
   }
 
   try {
-    const resp = await orgRest(org, `/services/data/${apiVersion(config)}/sobjects/${current.sobject}`, {
+    const resp = await orgRest(org, `/services/data/${apiVersion(config)}/sobjects/${encodeURIComponent(current.sobject)}`, {
       method: 'POST',
       body,
+      ...(headers ? { headers } : {}),
     });
     return {
       source: recordId,

@@ -9,14 +9,12 @@
  *   POST /api/manifest/build       (render + save package.xml + destructiveChanges)
  *   POST /api/compare/manifest     (render + save)
  *
- * ai.js / ai-context.js / prompts.js / metadata-mapper.js / git-utils.js are
- * mocked so the agentic collaborators are deterministic; execa returns a git
- * diff so the review/build paths run end to end.
+ * ai.js / ai-context.js / prompts.js / metadata-mapper.js / metadata-delta.js /
+ * git-utils.js are mocked so the agentic collaborators are deterministic;
+ * execa returns a git diff so the review/build paths run end to end.
  */
 
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from 'vitest';
-
-// ─── Mocks ──────────────────────────────────────────────────────────────────
 
 vi.mock('../../src/lib/log-writer.js', () => ({
   writeLog: vi.fn(),
@@ -65,6 +63,20 @@ vi.mock('../../src/lib/metadata-mapper.js', () => ({
   })),
   renderPackageXml: vi.fn(() => '<?xml version="1.0"?><Package/>'),
   countMembers: vi.fn(() => 2),
+  unmappedFilesError: vi.fn(() => null),
+}));
+
+vi.mock('../../src/lib/metadata-delta.js', () => ({
+  computeMetadataDelta: vi.fn(async () => ({
+    additive: { ApexClass: ['Foo'] },
+    destructive: { ApexClass: ['Bar'] },
+    unknown: [],
+    unlistable: [],
+    ignored: [],
+    addCount: 2,
+    delCount: 2,
+    changedFiles: 1,
+  })),
 }));
 
 vi.mock('../../src/lib/git-utils.js', () => ({
@@ -83,6 +95,9 @@ vi.mock('fs-extra', () => ({
     stat: vi.fn().mockResolvedValue({ mtime: new Date(), size: 0, isDirectory: () => false }),
     remove: vi.fn().mockResolvedValue(undefined),
     ensureDir: vi.fn().mockResolvedValue(undefined),
+    lstat: async () => ({}),
+    mkdir: async () => {},
+    realpath: async (p) => p,
     writeFile: vi.fn().mockResolvedValue(undefined),
     writeJson: vi.fn().mockResolvedValue(undefined),
   },
@@ -92,16 +107,12 @@ vi.mock('execa', () => ({
   execa: vi.fn().mockResolvedValue({ exitCode: 0, stdout: '', stderr: '' }),
 }));
 
-// ─── Imports ────────────────────────────────────────────────────────────────
-
 import request from 'supertest';
 import fs from 'fs-extra';
 import { execa } from 'execa';
 import { createGuiApp } from '../../src/lib/gui-server/index.js';
 import { isAiAvailable, runAiPrompt, providerSupportsAgenticTools } from '../../src/lib/ai.js';
 import { gatherGitLog } from '../../src/lib/ai-context.js';
-
-// ─── Shared config & helpers ──────────────────────────────────────────────────
 
 const MOCK_CONFIG = {
   _projectRoot: '/project',
@@ -145,8 +156,6 @@ beforeEach(() => {
   fs.pathExists.mockResolvedValue(false);
 });
 
-// ─── POST /api/review — AI success ────────────────────────────────────────────
-
 describe('POST /api/review — AI available', () => {
   it('runs the AI review over a non-empty diff and streams the result', async () => {
     execa.mockResolvedValue({ exitCode: 0, stdout: '+ added line\n- removed line' });
@@ -161,6 +170,13 @@ describe('POST /api/review — AI available', () => {
     const events = collectSse(res.text);
     expect(events.some((e) => e.type === 'log' && /looks good/.test(e.line))).toBe(true);
     expect(events.at(-1)).toMatchObject({ type: 'result', exitCode: 0 });
+  });
+
+  it('asks git for exact paths, which it quotes without -z', async () => {
+    execa.mockResolvedValue({ exitCode: 0, stdout: '' });
+    await request(app).post('/api/review').set('X-SFDT-CSRF', csrf).send({ base: 'main' });
+    const args = execa.mock.calls.map((c) => c[1]).find((a) => a?.includes('--name-status'));
+    expect(args).toContain('-z');
   });
 
   it('short-circuits when the diff is empty', async () => {
@@ -188,8 +204,6 @@ describe('POST /api/review — AI available', () => {
   });
 });
 
-// ─── POST /api/changelog/generate — AI success ────────────────────────────────
-
 describe('POST /api/changelog/generate — AI available', () => {
   it('streams the AI changelog output (agentic provider)', async () => {
     const res = await request(app)
@@ -199,7 +213,8 @@ describe('POST /api/changelog/generate — AI available', () => {
 
     expect(res.status).toBe(200);
     expect(runAiPrompt).toHaveBeenCalledOnce();
-    expect(gatherGitLog).not.toHaveBeenCalled(); // agentic → no pre-gather
+    expect(gatherGitLog).toHaveBeenCalledOnce();
+    expect(runAiPrompt.mock.calls[0][1].allowedTools).toEqual(['Read']);
     const events = collectSse(res.text);
     expect(events.at(-1)).toMatchObject({ type: 'result', exitCode: 0 });
   });
@@ -229,8 +244,6 @@ describe('POST /api/changelog/generate — AI available', () => {
   });
 });
 
-// ─── POST /api/release-notes/generate — AI success ────────────────────────────
-
 describe('POST /api/release-notes/generate — AI available', () => {
   it('streams the AI release notes output', async () => {
     const res = await request(app)
@@ -240,6 +253,8 @@ describe('POST /api/release-notes/generate — AI available', () => {
 
     expect(res.status).toBe(200);
     expect(runAiPrompt).toHaveBeenCalledOnce();
+    expect(gatherGitLog).toHaveBeenCalledOnce();
+    expect(runAiPrompt.mock.calls[0][1].allowedTools ?? []).not.toContainEqual(expect.stringMatching(/Bash|git/));
     const events = collectSse(res.text);
     expect(events.at(-1)).toMatchObject({ type: 'result', exitCode: 0 });
   });
@@ -255,8 +270,6 @@ describe('POST /api/release-notes/generate — AI available', () => {
   });
 });
 
-// ─── POST /api/manifest/build — render + save ─────────────────────────────────
-
 describe('POST /api/manifest/build', () => {
   it('renders a package.xml without saving by default', async () => {
     execa.mockResolvedValue({ exitCode: 0, stdout: 'A\tforce-app/main/default/classes/Foo.cls' });
@@ -270,7 +283,7 @@ describe('POST /api/manifest/build', () => {
     expect(res.body.ok).toBe(true);
     expect(res.body.addCount).toBe(2);
     expect(res.body.delCount).toBe(2);
-    expect(res.body.path).toBe(''); // not saved
+    expect(res.body.path).toBe('');
     expect(fs.writeFile).not.toHaveBeenCalled();
   });
 
@@ -286,13 +299,12 @@ describe('POST /api/manifest/build', () => {
     expect(res.body.ok).toBe(true);
     expect(res.body.filename).toBe('rl-1.0.0-package.xml');
     expect(res.body.path).toContain('rl-1.0.0-package.xml');
-    // primary + destructiveChanges (delCount > 0)
     expect(fs.writeFile).toHaveBeenCalledTimes(2);
   });
 
   it('returns 409 when a named manifest already exists', async () => {
     execa.mockResolvedValue({ exitCode: 0, stdout: 'A\tforce-app/main/default/classes/Foo.cls' });
-    fs.pathExists.mockResolvedValue(true); // file already there
+    fs.pathExists.mockResolvedValue(true);
 
     const res = await request(app)
       .post('/api/manifest/build')
@@ -301,6 +313,19 @@ describe('POST /api/manifest/build', () => {
 
     expect(res.status).toBe(409);
     expect(res.body.error).toMatch(/already exists/);
+  });
+
+  it('writes neither manifest when only the destructive one exists', async () => {
+    execa.mockResolvedValue({ exitCode: 0, stdout: 'A\tforce-app/main/default/classes/Foo.cls' });
+    fs.pathExists.mockImplementation(async (p) => String(p).includes('estructive'));
+
+    const res = await request(app)
+      .post('/api/manifest/build')
+      .set('X-SFDT-CSRF', csrf)
+      .send({ base: 'main', head: 'HEAD', name: '1.0.0', save: true });
+
+    expect(res.status).toBe(409);
+    expect(fs.writeFile).not.toHaveBeenCalled();
   });
 
   it('returns 400 for an invalid release label', async () => {
@@ -314,7 +339,8 @@ describe('POST /api/manifest/build', () => {
   });
 
   it('returns 500 when git diff fails', async () => {
-    execa.mockResolvedValue({ exitCode: 128, stdout: '', stderr: 'fatal: bad revision' });
+    const { computeMetadataDelta } = await import('../../src/lib/metadata-delta.js');
+    computeMetadataDelta.mockRejectedValueOnce(new Error('git diff failed: fatal: bad revision'));
     const res = await request(app)
       .post('/api/manifest/build')
       .set('X-SFDT-CSRF', csrf)
@@ -323,8 +349,6 @@ describe('POST /api/manifest/build', () => {
     expect(res.body.error).toMatch(/git diff failed/);
   });
 });
-
-// ─── POST /api/compare/manifest — render + save ───────────────────────────────
 
 describe('POST /api/compare/manifest', () => {
   it('renders xml from items without saving', async () => {

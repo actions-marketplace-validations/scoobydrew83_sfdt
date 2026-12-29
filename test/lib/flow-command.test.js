@@ -8,7 +8,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Command } from 'commander';
 
-// ─── Mock fs-extra so writeJson doesn't actually hit disk. ────────────────
 vi.mock('fs-extra', () => ({
   default: {
     ensureDir: vi.fn().mockResolvedValue(undefined),
@@ -16,8 +15,6 @@ vi.mock('fs-extra', () => ({
   },
 }));
 
-// ─── Mock execa so each `sf data query` returns a deterministic Tooling
-// API response. We dispatch on the SOQL text in the args. ─────────────────
 const execaCalls = [];
 let executor;
 
@@ -29,7 +26,6 @@ vi.mock('execa', () => ({
   }),
 }));
 
-// ─── Mock loadConfig so the flow command doesn't need a .sfdt/ on disk. ──
 vi.mock('../../src/lib/config.js', () => ({
   loadConfig: vi.fn(async () => ({
     _projectRoot: '/project',
@@ -42,6 +38,7 @@ vi.mock('../../src/lib/config.js', () => ({
 
 import { registerFlowCommand } from '../../src/commands/flow.js';
 import fs from 'fs-extra';
+import { CURRENT_API_NUMBER } from '../helpers/current-api-version.js';
 
 function buildProgram() {
   const program = new Command();
@@ -59,8 +56,8 @@ beforeEach(() => {
 describe('sfdt flow scan', () => {
   it('queries FlowDefinitions, then fetches each active version and writes a report', async () => {
     executor = (_cmd, args) => {
-      const soql = args[args.indexOf('-q') + 1] ?? '';
-      if (soql.startsWith('SELECT Id, DeveloperName, ActiveVersionId FROM FlowDefinition')) {
+      const soql = args[args.indexOf('--query') + 1] ?? '';
+      if (soql.includes(' FROM FlowDefinition WHERE ')) {
         return {
           stdout: JSON.stringify({
             result: {
@@ -84,7 +81,7 @@ describe('sfdt flow scan', () => {
                   Metadata: {
                     label: 'My Flow',
                     description: 'present',
-                    apiVersion: 62,
+                    apiVersion: CURRENT_API_NUMBER,
                     processType: 'Flow',
                   },
                 },
@@ -100,7 +97,6 @@ describe('sfdt flow scan', () => {
     await program.parseAsync(['node', 'sfdt', 'flow', 'scan', '--org', 'dev']);
 
     expect(execaCalls).toHaveLength(2);
-    // The flow command writes the report to logs/flow-scan-latest.json.
     expect(vi.mocked(fs.writeJson)).toHaveBeenCalledOnce();
     const [outPath, body] = vi.mocked(fs.writeJson).mock.calls[0];
     expect(outPath).toContain('flow-scan-latest.json');
@@ -139,8 +135,8 @@ describe('sfdt flow scan', () => {
 describe('sfdt flow conflicts', () => {
   it('detects record-triggered flows sharing the same object + timing + event', async () => {
     executor = (_cmd, args) => {
-      const soql = args[args.indexOf('-q') + 1] ?? '';
-      if (soql.startsWith('SELECT Id, DeveloperName, ActiveVersionId FROM FlowDefinition')) {
+      const soql = args[args.indexOf('--query') + 1] ?? '';
+      if (soql.includes(' FROM FlowDefinition WHERE ')) {
         return {
           stdout: JSON.stringify({
             result: {
@@ -212,7 +208,7 @@ describe('sfdt flow conflicts', () => {
 
   it('emits zero groups when no flows share object + timing + event', async () => {
     executor = (_cmd, args) => {
-      const soql = args[args.indexOf('-q') + 1] ?? '';
+      const soql = args[args.indexOf('--query') + 1] ?? '';
       if (soql.startsWith('SELECT Id, DeveloperName')) {
         return {
           stdout: JSON.stringify({

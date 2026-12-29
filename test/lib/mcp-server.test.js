@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import path from 'path';
 
 const mockRegisteredHandlers = new Map();
 
@@ -30,7 +31,7 @@ vi.mock('@modelcontextprotocol/sdk/types.js', () => ({
 }));
 
 vi.mock('execa', () => ({
-  execa: vi.fn().mockResolvedValue({ exitCode: 0, stdout: 'mock stdout', stderr: '' }),
+  execa: vi.fn().mockResolvedValue({ exitCode: 0, stdout: '{"status":0,"result":{"mock":true},"warnings":[]}', stderr: '' }),
 }));
 
 vi.mock('fs-extra', () => ({
@@ -38,6 +39,7 @@ vi.mock('fs-extra', () => ({
     pathExists: vi.fn().mockResolvedValue(true),
     readJson: vi.fn().mockResolvedValue({ latest: 'json' }),
     readdir: vi.fn().mockResolvedValue([]),
+    realpath: vi.fn().mockImplementation(async (p) => p),
   },
 }));
 
@@ -49,6 +51,12 @@ vi.mock('../../src/lib/config.js', () => ({
     defaultOrg: 'dev',
     logDir: '/project/logs',
   }),
+  findProjectRoot: vi.fn().mockReturnValue(null),
+}));
+
+vi.mock('../../src/lib/org-facts.js', async (original) => ({
+  ...(await original()),
+  isProductionOrg: vi.fn(async () => false),
 }));
 
 vi.mock('../../src/lib/mcp-parking.js', () => ({
@@ -58,16 +66,45 @@ vi.mock('../../src/lib/mcp-parking.js', () => ({
 
 import { execa } from 'execa';
 import fs from 'fs-extra';
-import { loadConfig } from '../../src/lib/config.js';
+import { loadConfig, findProjectRoot } from '../../src/lib/config.js';
 import { SfdtMcpServer, TOOLS } from '../../src/lib/mcp-server.js';
 import { parkIfNeeded, getParkedResult } from '../../src/lib/mcp-parking.js';
 
 describe('SfdtMcpServer', () => {
   let mcpServer;
 
+  const PROJECT_BOUND_ROOT = '/project';
+
+  async function startNeutralServer() {
+    mockRegisteredHandlers.clear();
+    loadConfig.mockReset();
+    loadConfig.mockRejectedValueOnce(new Error('no configured project in cwd'));
+    findProjectRoot.mockReturnValue(null);
+    const server = new SfdtMcpServer();
+    await server.start();
+    return server;
+  }
+
+  async function startWithUnloadableConfig(root = PROJECT_BOUND_ROOT) {
+    mockRegisteredHandlers.clear();
+    loadConfig.mockReset();
+    loadConfig.mockRejectedValueOnce(new Error('Failed to parse /project/.sfdt/config.json'));
+    findProjectRoot.mockReturnValue(root);
+    const server = new SfdtMcpServer();
+    await server.start();
+    return server;
+  }
+
   beforeEach(async () => {
     mockRegisteredHandlers.clear();
     vi.clearAllMocks();
+    loadConfig.mockReset();
+    loadConfig.mockResolvedValueOnce({
+      _projectRoot: PROJECT_BOUND_ROOT,
+      _configDir: `${PROJECT_BOUND_ROOT}/.sfdt`,
+      logDir: `${PROJECT_BOUND_ROOT}/logs`,
+      defaultOrg: 'dev',
+    });
     mcpServer = new SfdtMcpServer();
     await mcpServer.start();
   });
@@ -82,9 +119,8 @@ describe('SfdtMcpServer', () => {
     const result = await handler({});
     expect(result.tools).toBeDefined();
     expect(result.tools.some((t) => t.name === 'sfdt_preflight')).toBe(true);
-    // SEP-2549 cache metadata: catalog is static, so long TTL + global scope
     expect(result.ttlMs).toBe(86_400_000);
-    expect(result.cacheScope).toBe('global');
+    expect(result.cacheScope).toBe('session');
   });
 
   it('advertises optional projectRoot on every tool schema', () => {
@@ -110,17 +146,13 @@ describe('SfdtMcpServer', () => {
   });
 
   describe('call-tool actions', () => {
-    let callHandler;
-
-    beforeEach(() => {
-      callHandler = mockRegisteredHandlers.get('call-tool');
-    });
-
-    const callTool = (name, args = {}) => {
-      return callHandler({ params: { name, arguments: args } });
-    };
+    const callTool = (name, args = {}) =>
+      mockRegisteredHandlers.get('call-tool')({ params: { name, arguments: args } });
 
     it('routes a call through configuration loaded from explicit projectRoot', async () => {
+      await startNeutralServer();
+      const callNeutral = (name, args = {}) =>
+        mockRegisteredHandlers.get('call-tool')({ params: { name, arguments: args } });
       loadConfig.mockResolvedValueOnce({
         _projectRoot: '/workspace/customer-project',
         _configDir: '/workspace/customer-project/.sfdt',
@@ -129,7 +161,7 @@ describe('SfdtMcpServer', () => {
       });
       execa.mockResolvedValueOnce({ exitCode: 0, stdout: 'preflight pass', stderr: '' });
 
-      await callTool('sfdt_preflight', {
+      await callNeutral('sfdt_preflight', {
         projectRoot: '/workspace/customer-project',
         strict: true,
       });
@@ -143,9 +175,12 @@ describe('SfdtMcpServer', () => {
     });
 
     it('rejects an invalid explicit projectRoot without executing a command', async () => {
+      await startNeutralServer();
+      const callNeutral = (name, args = {}) =>
+        mockRegisteredHandlers.get('call-tool')({ params: { name, arguments: args } });
       loadConfig.mockRejectedValueOnce(new Error('project is not initialized with .sfdt'));
 
-      const result = await callTool('sfdt_preflight', {
+      const result = await callNeutral('sfdt_preflight', {
         projectRoot: '/workspace/not-a-project',
       });
 
@@ -155,6 +190,9 @@ describe('SfdtMcpServer', () => {
     });
 
     it('isolates concurrent calls routed to different project roots', async () => {
+      await startNeutralServer();
+      const callTool = (name, args = {}) =>
+        mockRegisteredHandlers.get('call-tool')({ params: { name, arguments: args } });
       loadConfig.mockImplementation(async (root) => ({
         _projectRoot: root || '/project',
         _configDir: `${root || '/project'}/.sfdt`,
@@ -175,6 +213,195 @@ describe('SfdtMcpServer', () => {
       expect(execa.mock.calls.map((call) => call[2].cwd)).toEqual(
         expect.arrayContaining(['/workspace/one', '/workspace/two'])
       );
+    });
+
+    describe('a project-bound server is not redirectable', () => {
+      it('refuses a projectRoot outside its own project, before running anything', async () => {
+        execa.mockClear();
+        const res = await callTool('sfdt_preflight', { projectRoot: '/workspace/other-customer' });
+
+        expect(res.isError).toBe(true);
+        expect(res.content[0].text).toMatch(/outside this server's project/);
+        expect(execa).not.toHaveBeenCalled();
+      });
+
+      it('accepts its own root restated', async () => {
+        loadConfig.mockResolvedValueOnce({
+          _projectRoot: PROJECT_BOUND_ROOT,
+          _configDir: `${PROJECT_BOUND_ROOT}/.sfdt`,
+          logDir: `${PROJECT_BOUND_ROOT}/logs`,
+        });
+        execa.mockResolvedValueOnce({ exitCode: 0, stdout: '{"status":0,"result":{}}', stderr: '' });
+
+        const res = await callTool('sfdt_preflight', { projectRoot: PROJECT_BOUND_ROOT });
+        expect(res.isError).toBeFalsy();
+        expect(execa).toHaveBeenCalled();
+      });
+
+      it('still allows omitting projectRoot entirely', async () => {
+        execa.mockResolvedValueOnce({ exitCode: 0, stdout: '{"status":0,"result":{}}', stderr: '' });
+        const res = await callTool('sfdt_preflight', {});
+        expect(res.isError).toBeFalsy();
+        expect(execa).toHaveBeenCalled();
+      });
+
+      it('accepts a subdirectory of its own root — it names the same project', async () => {
+        const sub = path.join(PROJECT_BOUND_ROOT, 'force-app', 'main', 'default');
+        loadConfig.mockResolvedValueOnce({
+          _projectRoot: PROJECT_BOUND_ROOT,
+          _configDir: `${PROJECT_BOUND_ROOT}/.sfdt`,
+          logDir: `${PROJECT_BOUND_ROOT}/logs`,
+        });
+        execa.mockResolvedValueOnce({ exitCode: 0, stdout: '{"status":0,"result":{}}', stderr: '' });
+
+        const res = await callTool('sfdt_preflight', { projectRoot: sub });
+        expect(res.isError).toBeFalsy();
+        expect(execa).toHaveBeenCalled();
+      });
+
+      it('still refuses a sibling that merely shares the root as a prefix', async () => {
+        execa.mockClear();
+        const res = await callTool('sfdt_preflight', { projectRoot: `${PROJECT_BOUND_ROOT}-evil` });
+
+        expect(res.isError).toBe(true);
+        expect(res.content[0].text).toMatch(/outside this server's project/);
+        expect(execa).not.toHaveBeenCalled();
+      });
+
+      it('SFDT_MCP_PROJECT_ROOTS widens it deliberately', async () => {
+        process.env.SFDT_MCP_PROJECT_ROOTS = ['/project', '/workspace/other-customer'].join(path.delimiter);
+        loadConfig.mockResolvedValueOnce({
+          _projectRoot: '/workspace/other-customer',
+          _configDir: '/workspace/other-customer/.sfdt',
+          logDir: '/workspace/other-customer/logs',
+        });
+        execa.mockResolvedValueOnce({ exitCode: 0, stdout: '{"status":0,"result":{}}', stderr: '' });
+
+        const res = await callTool('sfdt_preflight', { projectRoot: '/workspace/other-customer' });
+        expect(res.isError).toBeFalsy();
+        expect(execa).toHaveBeenCalled();
+        delete process.env.SFDT_MCP_PROJECT_ROOTS;
+      });
+    });
+
+    describe('a project whose config will not load is still a project', () => {
+      it('stays bound and refuses a foreign root when loadConfig throws at startup', async () => {
+        const server = await startWithUnloadableConfig();
+        expect(server).toBeDefined();
+        execa.mockClear();
+
+        const res = await callTool('sfdt_preflight', { projectRoot: '/workspace/other-customer' });
+
+        expect(res.isError).toBe(true);
+        expect(res.content[0].text).toMatch(/outside this server's project/);
+        expect(execa).not.toHaveBeenCalled();
+      });
+
+      it('is neutral only when discovery finds no project at all', async () => {
+        await startNeutralServer();
+        loadConfig.mockResolvedValueOnce({
+          _projectRoot: '/workspace/other-customer',
+          _configDir: '/workspace/other-customer/.sfdt',
+          logDir: '/workspace/other-customer/logs',
+        });
+        execa.mockResolvedValueOnce({ exitCode: 0, stdout: '{"status":0,"result":{}}', stderr: '' });
+
+        const res = await callTool('sfdt_preflight', { projectRoot: '/workspace/other-customer' });
+        expect(res.isError).toBeFalsy();
+        expect(execa).toHaveBeenCalled();
+      });
+    });
+
+    describe('SFDT_MCP_PROJECT_ROOTS pins which roots a server will serve', () => {
+      afterEach(() => { delete process.env.SFDT_MCP_PROJECT_ROOTS; });
+
+      it('refuses a root outside the allowlist, without running anything', async () => {
+        process.env.SFDT_MCP_PROJECT_ROOTS = '/workspace/one';
+        execa.mockClear();
+        const res = await callTool('sfdt_preflight', { projectRoot: '/workspace/other' });
+        expect(res.content[0].text).toMatch(/not in SFDT_MCP_PROJECT_ROOTS/);
+        expect(execa).not.toHaveBeenCalled();
+      });
+
+      it('allows a root that is in the allowlist', async () => {
+        process.env.SFDT_MCP_PROJECT_ROOTS = ['/workspace/one', '/workspace/two'].join(path.delimiter);
+        loadConfig.mockImplementation(async (root) => ({
+          _projectRoot: root || '/project', _configDir: `${root || '/project'}/.sfdt`, logDir: `${root || '/project'}/logs`,
+        }));
+        execa.mockResolvedValue({ exitCode: 0, stdout: '{"status":0,"result":{}}', stderr: '' });
+        const res = await callTool('sfdt_preflight', { projectRoot: '/workspace/two' });
+        expect(res.content[0].text).not.toMatch(/not in SFDT_MCP_PROJECT_ROOTS/);
+      });
+
+      it('is inert when unset — cross-project routing still works', async () => {
+        await startNeutralServer();
+        loadConfig.mockImplementation(async (root) => ({
+          _projectRoot: root || '/project', _configDir: `${root || '/project'}/.sfdt`, logDir: `${root || '/project'}/logs`,
+        }));
+        execa.mockResolvedValue({ exitCode: 0, stdout: '{"status":0,"result":{}}', stderr: '' });
+        const res = await callTool('sfdt_preflight', { projectRoot: '/workspace/anywhere' });
+        expect(res.isError).toBeFalsy();
+        expect(execa).toHaveBeenCalled();
+      });
+    });
+
+    describe('guarded workarounds', () => {
+      const confirmed = { confirmExecution: true };
+      afterEach(() => {
+        fs.realpath.mockImplementation(async (p) => p);
+        delete process.env.SFDT_MCP_PROJECT_ROOTS;
+      });
+
+      it('compares the launch project by where it physically is', async () => {
+        fs.realpath.mockImplementation(async (p) => p.replace(/^\/link/, '/physical'));
+        mockRegisteredHandlers.clear();
+        loadConfig.mockReset();
+        loadConfig.mockResolvedValue({ _projectRoot: '/link/app', _configDir: '/link/app/.sfdt', logDir: '/link/app/logs' });
+        await new SfdtMcpServer().start();
+        const res = await callTool('sfdt_preflight', { projectRoot: '/physical/app' });
+        expect(res.isError).toBeFalsy();
+      });
+
+      it('refuses a requested path that a symlink leads out of the project', async () => {
+        fs.realpath.mockImplementation(async (p) => p.replace(/^\/project\/escape/, '/victim'));
+        loadConfig.mockResolvedValue({ _projectRoot: '/project', _configDir: '/project/.sfdt', logDir: '/project/logs' });
+        const res = await callTool('sfdt_preflight', { projectRoot: '/project/escape' });
+        expect(res.content[0].text).toMatch(/outside this server's project/);
+        expect(execa).not.toHaveBeenCalled();
+      });
+
+      it('checks the project that is served, not only the path that was asked for', async () => {
+        process.env.SFDT_MCP_PROJECT_ROOTS = '/work/projA';
+        loadConfig.mockResolvedValue({ _projectRoot: '/work', _configDir: '/work/.sfdt', logDir: '/work/logs' });
+        const res = await callTool('sfdt_preflight', { projectRoot: '/work/projA' });
+        expect(res.content[0].text).toMatch(/not in SFDT_MCP_PROJECT_ROOTS/);
+        expect(execa).not.toHaveBeenCalled();
+      });
+
+      it('an argument name cannot forge a second log line', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        await callTool('sfdt_preflight', { 'x]\nMCP Call: sfdt_deploy argKeys=[': 1 });
+        const line = errorSpy.mock.calls.flat().find((l) => l.startsWith('MCP Call: sfdt_preflight'));
+        errorSpy.mockRestore();
+        expect(line).toBeDefined();
+        expect(line).not.toMatch(/\n|MCP Call.*MCP Call/s);
+      });
+
+      it.each(['import', 'load', 'delete'])('a confirmed sfdt data %s still refuses a set name that is a path or a flag', async (verb) => {
+        for (const set of ['../../stage', '--production']) {
+          const res = await callTool(`sfdt_data_${verb}`, { set, ...confirmed });
+          expect(res.isError, set).toBe(true);
+        }
+        expect(execa).not.toHaveBeenCalled();
+      });
+
+      it('returns the fix plan, which is only in the output of the CLI', async () => {
+        fs.pathExists.mockResolvedValueOnce(true);
+        fs.readJson.mockResolvedValueOnce({ quality: 'score' });
+        execa.mockResolvedValueOnce({ exitCode: 0, stdout: 'PLAN: split the trigger', stderr: '' });
+        const res = await callTool('sfdt_quality', { fixPlan: true });
+        expect(res.content[0].text).toContain('PLAN: split the trigger');
+      });
     });
 
     it('executes sfdt_preflight tool', async () => {
@@ -206,7 +433,7 @@ describe('SfdtMcpServer', () => {
         });
 
         expect(result.isError).toBe(true);
-        expect(result.content[0].text).toMatch(/not a qualified <Object>\.<Field> name/);
+        expect(result.content[0].text).toMatch(/"fields".*must not begin with "-"/);
         expect(execa, 'the CLI must never be reached with an injected flag').not.toHaveBeenCalled();
       });
 
@@ -323,16 +550,18 @@ describe('SfdtMcpServer', () => {
       );
     });
 
-    it('executes sfdt_validate as a dry-run deploy (passes --dry-run)', async () => {
-      execa.mockResolvedValueOnce({ exitCode: 0, stdout: 'validated', stderr: '' });
+    it('U002: executes sfdt_validate as a real validation (no --dry-run) and returns the job id', async () => {
+      execa.mockResolvedValueOnce({ exitCode: 0, stdout: '{"status":0,"result":{"validated":true,"jobId":"0Af000000000001AAA"}}', stderr: '' });
 
       const result = await callTool('sfdt_validate', { targetOrg: 'prod' });
-      expect(execa).toHaveBeenCalledWith(
-        'node',
-        expect.arrayContaining(['deploy', '--dry-run']),
-        expect.anything()
-      );
-      expect(result.content[0].text).toContain('validated');
+      const argv = execa.mock.calls.at(-1)[1];
+      expect(argv).toEqual(expect.arrayContaining(['deploy', '--skip-preflight']));
+      expect(argv).not.toContain('--dry-run');
+      expect(execa.mock.calls.at(-1)[2].env.SFDT_DRY_RUN).toBe('true');
+      // Per-run deploy inputs are blanked: an exported value cannot turn the validation into a deployment.
+      expect(execa.mock.calls.at(-1)[2].env.SFDT_DEPLOY_SOURCE_DIR).toBe('');
+      expect(execa.mock.calls.at(-1)[2].env.SFDT_VALIDATION_JOB_ID).toBe('');
+      expect(JSON.parse(result.content[0].text)).toMatchObject({ status: 0, result: { validated: true, jobId: '0Af000000000001AAA' } });
     });
 
     it('executes sfdt_compare tool and returns latest log when successful', async () => {
@@ -350,13 +579,35 @@ describe('SfdtMcpServer', () => {
       fs.readJson.mockResolvedValueOnce({ quality: 'score' });
       execa.mockResolvedValueOnce({ exitCode: 0, stdout: '', stderr: '' });
 
-      const result = await callTool('sfdt_quality', { fixPlan: true, generateStubs: true });
+      const result = await callTool('sfdt_quality', { fixPlan: true });
       expect(execa).toHaveBeenCalledWith(
         'node',
-        expect.arrayContaining(['quality', '--generate-stubs', '--fix-plan']),
+        expect.arrayContaining(['quality', '--fix-plan']),
         expect.anything()
       );
       expect(result.content[0].text).toContain('quality');
+    });
+
+    it('V08: sfdt_quality refuses the removed generateStubs input, names the replacement and runs nothing', async () => {
+      execa.mockClear();
+
+      const result = await callTool('sfdt_quality', { generateStubs: true });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('generateStubs');
+      expect(result.content[0].text).toContain('removed');
+      expect(result.content[0].text).toContain('sf template generate apex class');
+      expect(result.content[0].text).toContain('sfdt_coverage');
+      expect(execa).not.toHaveBeenCalled();
+    });
+
+    it('V08: sfdt_quality with generateStubs: false runs the analysis', async () => {
+      fs.pathExists.mockResolvedValueOnce(true);
+      fs.readJson.mockResolvedValueOnce({ quality: 'score' });
+      execa.mockResolvedValueOnce({ exitCode: 0, stdout: '', stderr: '' });
+
+      const result = await callTool('sfdt_quality', { generateStubs: false });
+      expect(result.isError).toBeUndefined();
+      expect(JSON.parse(result.content[0].text)).toEqual({ quality: 'score' });
     });
 
     it('executes sfdt_logs tool for preflight', async () => {
@@ -396,6 +647,14 @@ describe('SfdtMcpServer', () => {
       execa.mockResolvedValueOnce({ exitCode: 0, stdout: '{}', stderr: '' });
       await callTool('sfdt_audit', {});
       expect(execa).toHaveBeenCalledWith('node', expect.arrayContaining(['audit', 'all', '--json']), expect.anything());
+    });
+
+    it('sfdt_audit index:true runs audit all --index even when a single check is named', async () => {
+      execa.mockResolvedValueOnce({ exitCode: 0, stdout: '{}', stderr: '' });
+      await callTool('sfdt_audit', { org: 'prod', check: 'mfa', index: true });
+      const args = execa.mock.calls.at(-1)[1];
+      expect(args).toEqual(expect.arrayContaining(['audit', 'all', '--json', '--index', '--org', 'prod']));
+      expect(args).not.toContain('mfa');
     });
 
     it('executes sfdt_monitor with --backup when requested', async () => {
@@ -509,9 +768,9 @@ describe('SfdtMcpServer', () => {
       expect(execa).toHaveBeenCalledWith('node', expect.arrayContaining(['scratch', 'delete', 'dev1', '--yes', '--json']), expect.anything());
     });
 
-    it('sfdt_scratch_pool status is read-only (no confirmExecution needed)', async () => {
+    it('sfdt_scratch_pool_status is read-only (no confirmExecution needed)', async () => {
       execa.mockResolvedValueOnce({ exitCode: 0, stdout: JSON.stringify({ result: { size: 3 } }), stderr: '' });
-      const result = await callTool('sfdt_scratch_pool', { action: 'status' });
+      const result = await callTool('sfdt_scratch_pool_status', {});
       expect(result.isError).toBeFalsy();
       expect(execa).toHaveBeenCalledWith('node', expect.arrayContaining(['scratch', 'pool', 'status', '--json']), expect.anything());
     });
@@ -556,6 +815,59 @@ describe('SfdtMcpServer', () => {
       expect(result.content[0].text).toContain('quick deploy complete');
     });
 
+    it('U161: sfdt_notify refuses to send without confirmExecution', async () => {
+      const result = await callTool('sfdt_notify', { type: 'monitor' });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('confirmExecution');
+      expect(execa).not.toHaveBeenCalled();
+    });
+
+    it('U161: sfdt_notify runs notify snapshot --json and returns the parsed result', async () => {
+      // The shape `sfdt notify snapshot --json` really prints (emitJson envelope).
+      const envelope = {
+        status: 0,
+        result: { type: 'audit', org: 'dev', severity: 'warn', attempted: ['slack'], sent: ['slack'], failed: [] },
+        warnings: [],
+      };
+      execa.mockResolvedValueOnce({ exitCode: 0, stdout: JSON.stringify(envelope), stderr: '' });
+
+      const result = await callTool('sfdt_notify', { type: 'audit', confirmExecution: true });
+      expect(result.isError).toBeFalsy();
+      expect(execa).toHaveBeenCalledWith(
+        'node',
+        expect.arrayContaining(['notify', 'snapshot', '--type', 'audit', '--json']),
+        expect.anything()
+      );
+      expect(JSON.parse(result.content[0].text)).toEqual(envelope.result);
+    });
+
+    it('U161: sfdt_notify returns the error envelope data when a channel failed', async () => {
+      const envelope = {
+        status: 1,
+        name: 'Error',
+        message: 'Failed to send to: hook',
+        exitCode: 1,
+        warnings: [],
+        data: { attempted: ['hook'], sent: [], failed: [{ channel: 'hook', error: 'fetch failed' }] },
+      };
+      execa.mockResolvedValueOnce({ exitCode: 1, stdout: JSON.stringify(envelope), stderr: '' });
+      const result = await callTool('sfdt_notify', { confirmExecution: true });
+      expect(JSON.parse(result.content[0].text)).toEqual(envelope);
+    });
+
+    it('U161: sfdt_notify falls back to the raw output when the command prints no JSON', async () => {
+      execa.mockResolvedValueOnce({ exitCode: 2, stdout: 'boom', stderr: 'bad' });
+      const result = await callTool('sfdt_notify', { confirmExecution: true });
+      expect(JSON.parse(result.content[0].text)).toMatchObject({ exitCode: 2, stdout: 'boom', stderr: 'bad' });
+      expect(result.isError).toBe(true);
+    });
+
+    it('U161: sfdt_notify declares confirmExecution as required in its schema', () => {
+      const tool = TOOLS.find((t) => t.name === 'sfdt_notify');
+      expect(tool.inputSchema.required).toContain('confirmExecution');
+      expect(tool.inputSchema.properties.confirmExecution.type).toBe('boolean');
+    });
+
     it('executes sfdt_rollback tool and throws if confirmExecution is not true', async () => {
       const result = await callTool('sfdt_rollback', {});
       expect(result.isError).toBe(true);
@@ -573,6 +885,33 @@ describe('SfdtMcpServer', () => {
         expect.anything()
       );
       expect(result.content[0].text).toContain('rollbackStatus');
+    });
+
+    it('U032: sfdt_rollback is described as a redeploy of the previous manifest and takes org, manifest and confirmOrg', () => {
+      const tool = TOOLS.find((t) => t.name === 'sfdt_rollback');
+      expect(tool.description.toLowerCase()).toContain('redeploy');
+      expect(tool.description.toLowerCase()).toContain('previous manifest');
+      expect(tool.description).not.toMatch(/backup snapshot/i);
+      expect(tool.description).toMatch(/does not restore/i);
+      expect(Object.keys(tool.inputSchema.properties)).toEqual(
+        expect.arrayContaining(['org', 'manifest', 'confirmOrg', 'confirmExecution']),
+      );
+      expect(tool.inputSchema.required).toEqual(['confirmExecution']);
+    });
+
+    it('U032: sfdt_rollback passes the org, manifest and org confirmation to the CLI', async () => {
+      execa.mockResolvedValueOnce({ exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: '' });
+      await callTool('sfdt_rollback', {
+        confirmExecution: true,
+        org: 'prod',
+        manifest: 'manifest/release/deployed/package-1.0.xml',
+        confirmOrg: 'prod',
+      });
+      const cliArgs = execa.mock.calls.at(-1)[1];
+      expect(cliArgs).toEqual(expect.arrayContaining(['rollback', '--json']));
+      expect(cliArgs).toEqual(expect.arrayContaining(['--org', 'prod']));
+      expect(cliArgs).toEqual(expect.arrayContaining(['--manifest', 'manifest/release/deployed/package-1.0.xml']));
+      expect(cliArgs).toEqual(expect.arrayContaining(['--confirm-org', 'prod']));
     });
 
     it('executes sfdt_get_parked_result tool', async () => {
@@ -671,6 +1010,21 @@ describe('SfdtMcpServer', () => {
         );
       });
     });
+
+    it('U139: sfdt_record_edit and sfdt_record_clone pass skipAssignmentRules through as --skip-assignment-rules', async () => {
+      for (const tool of ['sfdt_record_edit', 'sfdt_record_clone']) {
+        execa.mockClear();
+        execa.mockResolvedValueOnce({ exitCode: 0, stdout: '{"outcome":"dry-run"}', stderr: '' });
+        await callTool(tool, {
+          id: '001800000000001AAA',
+          fields: { Name: 'X' },
+          skipAssignmentRules: true,
+          dryRun: true,
+          confirmExecution: true,
+        });
+        expect(execa.mock.calls[0][1], tool).toContain('--skip-assignment-rules');
+      }
+    });
   });
 
   describe('W3C trace context', () => {
@@ -682,7 +1036,7 @@ describe('SfdtMcpServer', () => {
     });
 
     it('echoes traceparent and tracestate in result _meta on success', async () => {
-      execa.mockResolvedValueOnce({ exitCode: 0, stdout: 'ok', stderr: '' });
+      execa.mockResolvedValueOnce({ exitCode: 0, stdout: '{"status":0,"result":{}}', stderr: '' });
 
       const result = await callHandler({
         params: {
@@ -707,7 +1061,7 @@ describe('SfdtMcpServer', () => {
     });
 
     it('treats a malformed traceparent as absent', async () => {
-      execa.mockResolvedValueOnce({ exitCode: 0, stdout: 'ok', stderr: '' });
+      execa.mockResolvedValueOnce({ exitCode: 0, stdout: '{"status":0,"result":{}}', stderr: '' });
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
       const result = await callHandler({
@@ -724,7 +1078,7 @@ describe('SfdtMcpServer', () => {
     });
 
     it('omits _meta when no trace context is provided', async () => {
-      execa.mockResolvedValueOnce({ exitCode: 0, stdout: 'ok', stderr: '' });
+      execa.mockResolvedValueOnce({ exitCode: 0, stdout: '{"status":0,"result":{}}', stderr: '' });
 
       const result = await callHandler({ params: { name: 'sfdt_preflight', arguments: {} } });
       expect(result._meta).toBeUndefined();
@@ -733,7 +1087,7 @@ describe('SfdtMcpServer', () => {
 
   describe('argument log redaction', () => {
     it('logs arg keys but never arg values', async () => {
-      execa.mockResolvedValueOnce({ exitCode: 0, stdout: 'ok', stderr: '' });
+      execa.mockResolvedValueOnce({ exitCode: 0, stdout: '{"status":0,"result":{}}', stderr: '' });
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
       const callHandler = mockRegisteredHandlers.get('call-tool');
@@ -806,5 +1160,15 @@ describe('MCP tool examples (advanced tool use)', () => {
         }
       }
     }
+  });
+});
+
+describe('RunRelevantTests is labelled Beta in the MCP schemas', () => {
+  it.each(['sfdt_validate', 'sfdt_deploy'])('U160: %s testLevel description marks RunRelevantTests as Beta', (name) => {
+    const tool = TOOLS.find((t) => t.name === name);
+    const desc = tool.inputSchema.properties.testLevel.description ?? '';
+    expect(desc).toMatch(/RunRelevantTests/);
+    expect(desc).toMatch(/Beta/);
+    expect(desc).toMatch(/production/i);
   });
 });

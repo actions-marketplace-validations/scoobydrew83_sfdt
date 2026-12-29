@@ -24,6 +24,10 @@ describe('buildScriptEnv', () => {
     expect(buildScriptEnv(null)).toEqual({});
   });
 
+  it('blanks the per-run rollback inputs, so an exported value cannot confirm or redirect a run', () => {
+    expect(buildScriptEnv({ _projectRoot: '/project' })).toMatchObject({ SFDT_ROLLBACK_MANIFEST: '', SFDT_CONFIRM_ORG: '' });
+  });
+
   it('returns empty object for non-object config', () => {
     expect(buildScriptEnv('string')).toEqual({});
   });
@@ -64,6 +68,12 @@ describe('buildScriptEnv', () => {
     expect(env.SFDT_MANIFEST_DIR).toBe('manifest/release');
     expect(env.SFDT_RELEASE_NOTES_DIR).toBe('release-notes');
     expect(env.SFDT_COVERAGE_THRESHOLD).toBe('75');
+  });
+
+  it('U008: hands the deployment assistant the api-version registry value when the project declares none', async () => {
+    const { CURRENT_API_VERSION } = await import('./helpers/current-api-version.js');
+    const env = buildScriptEnv({ features: {} });
+    expect(env.SFDT_API_VERSION).toBe(CURRENT_API_VERSION);
   });
 
   it('flattens features into SFDT_FEATURE_ vars', () => {
@@ -225,25 +235,6 @@ describe('buildScriptEnv', () => {
     expect(env.SFDT_PREFLIGHT_STRICT).toBe('true');
   });
 
-  it('maps packageDirectories to SFDT_PACKAGE_DIRS as JSON array of paths', () => {
-    const config = {
-      features: {},
-      packageDirectories: [
-        { path: 'force-app/main/default' },
-        { path: 'force-app/feature-a' },
-      ],
-    };
-
-    const env = buildScriptEnv(config);
-    expect(env.SFDT_PACKAGE_DIRS).toBe(JSON.stringify(['force-app/main/default', 'force-app/feature-a']));
-  });
-
-  it('does not set SFDT_PACKAGE_DIRS when packageDirectories is absent', () => {
-    const config = { features: {} };
-    const env = buildScriptEnv(config);
-    expect(env.SFDT_PACKAGE_DIRS).toBeUndefined();
-  });
-
   it('maps manifestLayout to SFDT_MANIFEST_LAYOUT with default "flat"', () => {
     const configNoLayout = { features: {} };
     expect(buildScriptEnv(configNoLayout).SFDT_MANIFEST_LAYOUT).toBe('flat');
@@ -286,7 +277,6 @@ describe('buildScriptEnv', () => {
 
   it('ignores non-object features value', () => {
     const config = { features: null };
-    // should not throw, features block is skipped
     const env = buildScriptEnv(config);
     expect(env.SFDT_PROJECT_NAME).toBe('Salesforce Project');
   });

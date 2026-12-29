@@ -1,6 +1,7 @@
 import fs from 'fs-extra';
 import path from 'path';
-import { execa } from 'execa';
+import { execa } from './exec.js';
+import { assertOwnFile } from './safe-path.js';
 
 const SFDX_PROJECT_FILE = 'sfdx-project.json';
 
@@ -14,6 +15,12 @@ export function resolveLogDir(config) {
       : path.join(config._projectRoot, config.logDir);
   }
   return path.join(config._projectRoot, 'logs');
+}
+
+/** Reads a log for a prompt; throws when it is behind a link, which could lead to a private file. */
+async function readOwnLog(file, read = fs.readJson) {
+  assertOwnFile(file);
+  return read(file, 'utf8');
 }
 
 /**
@@ -43,13 +50,11 @@ export async function buildProjectContext(config) {
     lines.push(`- Apex Classes Under Test: ${apexClasses.join(', ')}`);
   }
 
-  // Read namespace from sfdx-project.json if present
   try {
     const sfdxPath = path.join(config._projectRoot, SFDX_PROJECT_FILE);
     const sfdxProject = await fs.readJson(sfdxPath);
     if (sfdxProject.namespace) lines.push(`- Namespace: ${sfdxProject.namespace}`);
   } catch {
-    // sfdx-project.json absent or unreadable — skip
   }
 
   if (!lines.length) return '';
@@ -81,12 +86,11 @@ export async function readLatestTestRuns(config, limit = 3) {
     if (runs.length >= limit) break;
     let raw;
     try {
-      raw = await fs.readJson(path.join(resultsDir, file));
+      raw = await readOwnLog(path.join(resultsDir, file));
     } catch {
       continue;
     }
 
-    // New structured envelope format
     if (raw?.schemaVersion === '1' && raw.type === 'test-run') {
       const d = raw.data ?? {};
       runs.push({
@@ -144,9 +148,8 @@ export async function readLatestPreflight(config) {
 
   try {
     const primary = path.join(logDir, 'preflight-latest.json');
-    if (await fs.pathExists(primary)) raw = await fs.readJson(primary);
+    if (await fs.pathExists(primary)) raw = await readOwnLog(primary);
   } catch {
-    // fall through to glob fallback
   }
 
   if (!raw) {
@@ -156,15 +159,13 @@ export async function readLatestPreflight(config) {
         .filter((f) => f.startsWith('preflight_') && f.endsWith('.json'))
         .sort()
         .reverse();
-      if (candidates.length) raw = await fs.readJson(path.join(logDir, candidates[0]));
+      if (candidates.length) raw = await readOwnLog(path.join(logDir, candidates[0]));
     } catch {
-      // ignore
     }
   }
 
   if (!raw) return null;
 
-  // Normalize structured envelope to flat shape expected by formatPreflightSection
   if (raw?.schemaVersion === '1') {
     return { date: raw.timestamp, status: raw.data?.status, checks: raw.data?.checks ?? [] };
   }
@@ -178,7 +179,7 @@ export async function readLatestPreflight(config) {
 export async function readDeployHistory(config, limit = 3) {
   const logDir = resolveLogDir(config);
   try {
-    const history = await fs.readJson(path.join(logDir, 'deploy-history.json'));
+    const history = await readOwnLog(path.join(logDir, 'deploy-history.json'));
     if (!Array.isArray(history)) return [];
     return history.slice(0, limit);
   } catch {
@@ -241,9 +242,10 @@ export function formatDeployHistorySection(history) {
 /**
  * Collect recent git history as plain text, optionally scoped to a path.
  *
- * Used by the HTTP (OpenAI-compatible) AI provider, which cannot run `git log`
- * itself. CLI providers let the model fetch this; for `http` the caller
- * pre-gathers it and injects it into the prompt via frameProvidedContext().
+ * Callers pre-gather this for every AI provider and inject it into the prompt via
+ * frameProvidedContext(). The model is never granted `git log` or `git diff`: both
+ * accept `--output=<file>`, so the grant is a file write
+ * (test/lib/ai-tool-grants.test.js).
  *
  * @param {string} projectRoot - Repo working directory
  * @param {object} [opts]
@@ -284,8 +286,7 @@ export async function gatherLatestTestResults(config, maxChars = 20000) {
     } catch {
       return '';
     }
-    // Pick the most recently modified .json by mtime — robust to any filename
-    // scheme (ISO timestamps, UUIDs, etc.), unlike a lexicographic sort.
+    // GUARD(test: test/lib/ai-context.test.js::picks the newest file by time, not by name): file names do not sort by date
     const jsonFiles = entries.filter((f) => f.endsWith('.json'));
     if (!jsonFiles.length) return '';
     const stated = await Promise.all(
@@ -303,7 +304,7 @@ export async function gatherLatestTestResults(config, maxChars = 20000) {
   }
 
   try {
-    const raw = await fs.readFile(target, 'utf8');
+    const raw = await readOwnLog(target, fs.readFile);
     return raw.length > maxChars ? raw.slice(0, maxChars) + '\n…(truncated)' : raw;
   } catch {
     return '';
@@ -311,8 +312,8 @@ export async function gatherLatestTestResults(config, maxChars = 20000) {
 }
 
 /**
- * Frame pre-gathered context for a non-agentic HTTP model so it uses the
- * provided text instead of trying to run a command to fetch it.
+ * Frame pre-gathered context so the model uses the provided text instead of
+ * trying to run a command to fetch it.
  *
  * @param {string} label - Human label, e.g. "Git history"
  * @param {string} content - The gathered text
@@ -330,13 +331,17 @@ export function frameProvidedContext(label, content) {
  * Format metadata type breakdown (from parseDiffToMetadata) as a section string.
  * Returns '' if both additive and destructive are empty.
  */
-export function formatMetadataTypesSection(parsed) {
+export function formatMetadataTypesSection(parsed, { maxMembers = Infinity } = {}) {
   const lines = [];
+  const names = (members) =>
+    members.length > maxMembers
+      ? `${members.slice(0, maxMembers).join(', ')} and ${members.length - maxMembers} more`
+      : members.join(', ');
   for (const [type, members] of Object.entries(parsed.additive ?? {})) {
-    if (members.length) lines.push(`- ${type}: ${members.join(', ')}`);
+    if (members.length) lines.push(`- ${type}: ${names(members)}`);
   }
   for (const [type, members] of Object.entries(parsed.destructive ?? {})) {
-    if (members.length) lines.push(`- ${type} (deleted): ${members.join(', ')}`);
+    if (members.length) lines.push(`- ${type} (deleted): ${names(members)}`);
   }
   if (!lines.length) return '';
   return '## AFFECTED METADATA TYPES\n' + lines.join('\n');

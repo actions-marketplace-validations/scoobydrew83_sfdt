@@ -19,27 +19,12 @@
 import path from 'node:path';
 import { createBridgeAuthMiddleware, createBridgeCorsMiddleware } from './middleware.js';
 import { readDisabledFeatures } from './feature-flags.js';
+import { defaultApiVersion } from '../api-version-default.js';
+import { assertOwnFile } from '../safe-path.js';
 
-// Hard cap on `quality.flowXml` payloads. Salesforce Flow JSON is typically
-// tens of KB; the largest realistic flow we've measured is ~800 KB. 5 MB is a
-// safe ceiling that still prevents memory-exhaustion via crafted JSON before
-// JSON.parse runs.
+// GUARD(test: test/lib/bridge-routes.test.js::rejects an over-the-5MB-cap flowXml at the route guard): crafted JSON must be refused before JSON.parse uses the memory
 const MAX_FLOW_XML_BYTES = 5 * 1024 * 1024;
 
-// Lazy imports are used throughout this file (flow-core's bridge contract,
-// flow-quality, flow-deploy-runner, flow-rollback-runner). Two reasons:
-//
-//  1. flow-core ships as a separate npm package whose `dist/` is produced by
-//     a TypeScript build. `sfdt ui` must boot even before
-//     `npm run build:flow-core` has run — eager static imports would crash
-//     the server at module-load time.
-//  2. The runners (flow-deploy-runner, flow-rollback-runner) spawn `sf`
-//     subprocesses on demand. Static-importing them eagerly would defeat
-//     code-splitting and force every dashboard cold-start to read modules
-//     it may never use this session.
-//
-// The first call to each path pays a one-time import cost (cached via
-// require/import's own module cache); subsequent calls are free.
 let _contract = null;
 async function loadContract() {
   if (_contract) return _contract;
@@ -81,34 +66,19 @@ export function mountBridgeRoutes(app, { port, version, config, projectRoot, con
   const auth = createBridgeAuthMiddleware();
   const limiter = rateLimiter ?? ((_req, _res, next) => next());
   const resolvedProjectRoot = resolveProjectRoot({ projectRoot, configDir });
-  // Where the CLI writes audit/monitor snapshots; mirrors gui-server so a custom
-  // config.logDir is honoured instead of always reading <projectRoot>/logs.
+  // GUARD(test: test/lib/bridge-routes-extra.test.js::reads snapshots from a configured logDir): a custom logDir must be read here too
   const resolvedLogDir = logDir || (resolvedProjectRoot ? path.join(resolvedProjectRoot, 'logs') : null);
 
-  // Mount CORS as a path-prefix middleware so it runs on every HTTP method —
-  // including OPTIONS preflights — for any /api/bridge/* path. The middleware
-  // short-circuits OPTIONS with 204 before falling through to the route
-  // handlers. Doing it this way avoids Express 5's wildcard-route restrictions.
+  // GUARD(test: test/lib/bridge-routes.test.js::accepts an OPTIONS preflight with 204 and CORS headers): Express 5 restricts wildcard routes; preflights need this mount
   app.use('/api/bridge', cors);
 
-  // Discovery probe — no auth required so the extension can detect whether
-  // localhost is reachable without prompting the user for a token first.
-  //
-  // Security model: this endpoint deliberately exposes serverVersion,
-  // protocolVersion, and the disabledFeatures kill-switch list to any
-  // process able to reach localhost:7654. None of these are secrets, but on
-  // a shared/containerised dev host other local users could enumerate them
-  // (the bind is per-user but the loopback is shared). The bearer token —
-  // the authoritative gate on mutating bridge calls — is NEVER exposed here.
+  // GUARD(test: test/lib/bridge-routes.test.js::returns the server version without requiring a bearer token): the probe must work without a token and expose nothing secret
   app.get('/api/bridge/ping', limiter, async (_req, res) => {
     let disabledFeatures = [];
     if (resolvedProjectRoot) {
       try {
         disabledFeatures = await readDisabledFeatures(resolvedProjectRoot);
       } catch {
-        // readDisabledFeatures already handles known I/O / parse errors;
-        // the try here is defensive against unforeseen throws so the ping
-        // response always lands.
       }
     }
     const { PROTOCOL_VERSION } = await loadContract();
@@ -124,7 +94,6 @@ export function mountBridgeRoutes(app, { port, version, config, projectRoot, con
     });
   });
 
-  // General exchange endpoint. The body must be a valid SfdtRequest.
   app.post('/api/bridge/exchange', limiter, auth, async (req, res) => {
     const { validateSfdtRequest, makeErrorResponse, makeSuccessResponse } = await loadContract();
 
@@ -175,7 +144,6 @@ async function dispatch(request, { version, config, projectRoot, logDir, makeSuc
         try {
           disabledFeatures = await readDisabledFeatures(projectRoot);
         } catch {
-          // Defensive — readDisabledFeatures already swallows known errors.
         }
       }
       const { PROTOCOL_VERSION } = await loadContract();
@@ -190,23 +158,7 @@ async function dispatch(request, { version, config, projectRoot, logDir, makeSuc
     case 'version':
       return makeSuccessResponse(request.requestId, { version });
     case 'quality': {
-      // Phase 5: bridge wires `quality` through to flow-core. The contract's
-      // `flowXml` field is named for the eventual XML-file path; for now we
-      // accept JSON-stringified Tooling API Metadata so the Chrome extension
-      // and the CLI dashboard share this path. Full XML parsing lands in
-      // Phase 7's distribution work.
-      //
-      // Size-cap the payload BEFORE JSON.parse so a multi-GB string from a
-      // misbehaving caller can't exhaust memory. Measure in UTF-8 BYTES
-      // (Buffer.byteLength) rather than String.length, which returns UTF-16
-      // code units — a payload of mostly multibyte characters could otherwise
-      // be up to 3× larger than length suggests. Flow XML is ASCII-heavy in
-      // practice so the gap rarely bites, but the comment promised "before
-      // JSON.parse a multi-GB string", and that promise needs byte
-      // accuracy. Pairs with the per-route 6 MB express.json limit applied
-      // in gui-server/index.js (defence in depth: parser rejects oversized
-      // bodies first; this catches anything that slips past a reconfigured
-      // limit or a non-HTTP entrypoint).
+      // GUARD(test: test/lib/bridge-routes.test.js::measures the flowXml cap in UTF-8 bytes, not string length): string length undercounts multibyte payloads up to three times
       if (
         typeof request.flowXml === 'string' &&
         Buffer.byteLength(request.flowXml, 'utf8') > MAX_FLOW_XML_BYTES
@@ -228,7 +180,8 @@ async function dispatch(request, { version, config, projectRoot, logDir, makeSuc
           'REQUEST_INVALID',
         );
       }
-      const report = runFlowQuality(metadata);
+      // GUARD(test: test/lib/bridge-routes.test.js::U095: the bridge quality call measures a flow's version against the project's): a default version would misjudge the flow
+      const report = runFlowQuality(metadata, { currentApiVersion: config?.sourceApiVersion || undefined });
       return makeSuccessResponse(request.requestId, {
         overallScore: report.summary.overallScore,
         rating: report.summary.rating,
@@ -237,16 +190,40 @@ async function dispatch(request, { version, config, projectRoot, logDir, makeSuc
         issueFamilyCount: report.issueFamilies.length,
       });
     }
+    case 'quality.results': {
+      // GUARD(test: test/lib/bridge-routes.test.js::returns the latest quality snapshot, preserving a SKIPPED verdict): the panel and the dashboard must agree, SKIPPED included
+      if (!projectRoot) {
+        return makeErrorResponse(
+          request.requestId,
+          'Cannot read quality results: no project root resolved on the bridge',
+          'INTERNAL_ERROR',
+        );
+      }
+      const { readQuality } = await import('../gui-server/parsers.js');
+      const snapshot = await readQuality(logDir || path.join(projectRoot, 'logs'));
+      if (!snapshot) {
+        return makeSuccessResponse(request.requestId, {
+          available: false,
+          hint: 'No quality results yet — run Quality from the `sfdt ui` dashboard to record a run.',
+        });
+      }
+      return makeSuccessResponse(request.requestId, {
+        available: true,
+        timestamp: snapshot.date ?? null,
+        status: snapshot.status ?? null,
+        summary: snapshot.summary ?? { critical: 0, high: 0, medium: 0, low: 0 },
+        violations: snapshot.violations ?? [],
+        unavailableMessage: snapshot.unavailableMessage ?? null,
+      });
+    }
     case 'deploy': {
-      // Spawns `sf project deploy start --metadata Flow:<name>`. The
-      // extension's flow-deploy feature is expected to send `flowApiName`
-      // (the Flow's developer name) rather than the URL's `flowId`, which
-      // can be a Salesforce Id or a managed-package path neither of which
-      // is the right metadata identifier for deploy.
+      // GUARD(test: test/lib/bridge-routes-extra.test.js::returns the runner data on a successful deploy): flowId can be a record id, which deploy cannot use
       const { runFlowDeploy } = await import('../flow-deploy-runner.js');
       const flowApiName = request.flowApiName ?? request.flowId;
       const result = await runFlowDeploy({
         flowApiName,
+        // GUARD(test: test/lib/bridge-routes-extra.test.js::U151: hands the browser org id to the deploy runner, which checks it): the runner deploys only when the target is this org
+        orgId: request.orgId,
         ...(request.targetOrg !== undefined ? { targetOrg: request.targetOrg } : {}),
         ...(request.validateOnly !== undefined ? { validateOnly: request.validateOnly } : {}),
       });
@@ -255,15 +232,13 @@ async function dispatch(request, { version, config, projectRoot, logDir, makeSuc
         : makeErrorResponse(request.requestId, result.error, result.code ?? 'INTERNAL_ERROR');
     }
     case 'rollback': {
-      // Salesforce activates / deactivates / rolls back via Tooling-API
-      // PATCH on FlowDefinition.Metadata.activeVersionNumber. toVersion=0
-      // is the documented way to deactivate. Like deploy, the canonical
-      // identifier is flowApiName; flowId stays as a legacy fallback.
+      // GUARD(test: test/lib/bridge-routes-extra.test.js::returns the runner data on a successful rollback): flowId can be a record id, which rollback cannot use
       const { runFlowRollback } = await import('../flow-rollback-runner.js');
       const flowApiName = request.flowApiName ?? request.flowId;
       const result = await runFlowRollback({
         flowApiName,
         toVersion: request.toVersion,
+        orgId: request.orgId,
         ...(request.targetOrg !== undefined ? { targetOrg: request.targetOrg } : {}),
       });
       return result.ok
@@ -271,14 +246,7 @@ async function dispatch(request, { version, config, projectRoot, logDir, makeSuc
         : makeErrorResponse(request.requestId, result.error, result.code ?? 'INTERNAL_ERROR');
     }
     case 'telemetry.snapshot': {
-      // Persist the extension-reported telemetry counters so
-      // `sfdt extension stats` can read them. Writes are best-effort: a
-      // failure to write the file should not break the extension.
-      //
-      // The snapshot must land in the project's .sfdt/ directory so
-      // `sfdt extension stats` (which reads via getConfigDir()) finds it —
-      // process.cwd() would point at wherever the user launched sfdt ui from,
-      // not the project root, and the read would always miss.
+      // GUARD(test: test/lib/bridge-routes.test.js::writes a snapshot to .sfdt/telemetry-snapshot.json and echoes the path back): process.cwd() is not the project root, so stats would miss it
       if (!projectRoot) {
         return makeErrorResponse(
           request.requestId,
@@ -289,6 +257,7 @@ async function dispatch(request, { version, config, projectRoot, logDir, makeSuc
       const fsExtra = (await import('fs-extra')).default;
       const file = path.join(projectRoot, '.sfdt', 'telemetry-snapshot.json');
       try {
+        assertOwnFile(file);
         await fsExtra.outputJson(
           file,
           {
@@ -308,8 +277,6 @@ async function dispatch(request, { version, config, projectRoot, logDir, makeSuc
       }
     }
     case 'org-health': {
-      // Return the latest audit/monitor snapshots the CLI wrote under logs/.
-      // Read-only; mirrors the gui-server /api/audit + /api/monitor routes.
       if (!projectRoot) {
         return makeErrorResponse(
           request.requestId,
@@ -335,8 +302,6 @@ async function dispatch(request, { version, config, projectRoot, logDir, makeSuc
       return makeSuccessResponse(request.requestId, { audit, monitor });
     }
     case 'scan': {
-      // Live metadata inventory — the same `fetchInventory` the `sfdt scan`
-      // command runs, so the bridge and CLI agree by construction.
       try {
         const { fetchInventory } = await import('../org-inventory.js');
         const org = config?.defaultOrg;
@@ -356,8 +321,6 @@ async function dispatch(request, { version, config, projectRoot, logDir, makeSuc
       }
     }
     case 'compare': {
-      // Live inventory diff — the same `fetchInventory` + `diffInventories` the
-      // `sfdt compare` command runs. `left`/`right` are org aliases or "local".
       try {
         const { fetchInventory } = await import('../org-inventory.js');
         const { diffInventories } = await import('../org-diff.js');
@@ -379,18 +342,13 @@ async function dispatch(request, { version, config, projectRoot, logDir, makeSuc
       }
     }
     case 'drift': {
-      // `sfdt drift` is a heavy shell-based local-vs-org content diff. Rather than
-      // trigger a multi-minute retrieve from a browser click, return the latest
-      // snapshot the CLI wrote (read-only, consistent with the dashboard),
-      // optionally scoped to a component.
+      // GUARD(test: test/lib/bridge-routes-extra.test.js::drift without refresh does NOT run the script): a browser click must not start a retrieve that takes minutes
       if (!projectRoot) {
         return makeErrorResponse(request.requestId, 'No project root resolved on the bridge', 'INTERNAL_ERROR');
       }
       const fsExtra = (await import('fs-extra')).default;
       const file = path.join(logDir || path.join(projectRoot, 'logs'), 'drift-latest.json');
       if (request.refresh) {
-        // Run drift live (heavy: full retrieve + diff) before reading the fresh
-        // snapshot — same `ops/drift.sh` the `sfdt drift` command runs.
         try {
           const { runScript } = await import('../script-runner.js');
           await runScript('ops/drift.sh', config ?? {}, {
@@ -413,7 +371,9 @@ async function dispatch(request, { version, config, projectRoot, logDir, makeSuc
       } catch (err) {
         return makeErrorResponse(request.requestId, `Could not read drift snapshot: ${err.message}`, 'INTERNAL_ERROR');
       }
-      let components = Array.isArray(snapshot?.components) ? snapshot.components : [];
+      // GUARD(test: test/lib/bridge-routes-extra.test.js::U021: drift reads the snapshot the drift script writes): older snapshots keep status and components at the top level
+      const payload = snapshot?.data && typeof snapshot.data === 'object' ? snapshot.data : snapshot;
+      let components = Array.isArray(payload?.components) ? payload.components : [];
       if (request.component) {
         const needle = request.component.toLowerCase();
         components = components.filter((c) =>
@@ -423,19 +383,15 @@ async function dispatch(request, { version, config, projectRoot, logDir, makeSuc
       return makeSuccessResponse(request.requestId, {
         available: true,
         org: snapshot?.org ?? null,
-        driftStatus: snapshot?.driftStatus ?? null,
+        driftStatus: payload?.status ?? snapshot?.driftStatus ?? null,
+        ...(payload?.error ? { error: payload.error } : {}),
         timestamp: snapshot?.timestamp ?? snapshot?.date ?? null,
         component: request.component ?? null,
         components,
       });
     }
     case 'manifest.discover': {
-      // Read-only org metadata discovery for the manifest builder — the same
-      // org-inventory helpers the `sfdt scan` command and the GUI's
-      // /api/manifest/discover-org route use, so every surface sees the same
-      // tree. No `type` → list type names; with `type` → list that type's
-      // members. A listMetadata failure surfaces as an error — never a
-      // fabricated empty tree.
+      // GUARD(test: test/lib/bridge-routes.test.js::manifest.discover surfaces an unlistable type as an error, never an empty tree): a failed listing must never look like an empty tree
       const org = request.org ?? config?.defaultOrg;
       if (!org) {
         return makeErrorResponse(
@@ -468,10 +424,7 @@ async function dispatch(request, { version, config, projectRoot, logDir, makeSuc
       }
     }
     case 'manifest.render': {
-      // Pure render — no org round-trip. XML goes through renderPackageXml
-      // (metadata-mapper.js), the single manifest writer across every surface,
-      // so bridge output is byte-identical to `sfdt manifest` and the GUI
-      // builder. Destructive mode returns the paired files.
+      // GUARD(test: test/lib/bridge-routes.test.js::returns XML byte-identical to renderPackageXml): bridge, CLI and dashboard manifests must be byte-identical
       const { collapseManifestItems } = await loadContract();
       const metadata = collapseManifestItems(request.items);
       if (Object.keys(metadata).length === 0) {
@@ -479,7 +432,7 @@ async function dispatch(request, { version, config, projectRoot, logDir, makeSuc
       }
       const { renderPackageXml } = await import('../metadata-mapper.js');
       const mode = request.mode ?? 'additive';
-      const resolvedVersion = request.apiVersion ?? config?.sourceApiVersion ?? '63.0';
+      const resolvedVersion = request.apiVersion ?? (config?.sourceApiVersion || defaultApiVersion());
       if (mode === 'destructive') {
         return makeSuccessResponse(request.requestId, {
           mode,
@@ -493,14 +446,12 @@ async function dispatch(request, { version, config, projectRoot, logDir, makeSuc
       });
     }
     case 'ai': {
-      // Run the prompt through the project's configured AI provider — the same
-      // `runAiPrompt` the `sfdt ai prompt` command uses, which already redacts
-      // sensitive data, wraps an anti-injection preamble, and runs the provider
-      // in a read-only tool sandbox. Gated on the project opting into AI.
+      // GUARD(test: test/lib/bridge-routes.test.js::rejects ai when the project has not opted into AI features): a project must opt in before browser prompts reach an AI
       if (!config) {
         return makeErrorResponse(request.requestId, 'No config resolved on the bridge', 'INTERNAL_ERROR');
       }
-      const { isAiAvailable, aiUnavailableMessage, runAiPrompt } = await import('../ai.js');
+      const { isAiAvailable, aiUnavailableMessage } = await import('../ai.js');
+      const { askAi } = await import('../ai-answer.js');
       if (!config.features?.ai) {
         return makeErrorResponse(
           request.requestId,
@@ -515,18 +466,14 @@ async function dispatch(request, { version, config, projectRoot, logDir, makeSuc
       if (request.context && typeof request.context === 'object' && Object.keys(request.context).length > 0) {
         prompt += `\n\n--- Context ---\n${JSON.stringify(request.context, null, 2)}`;
       }
-      try {
-        const result = await runAiPrompt(prompt, { config, aiEnabled: true, interactive: false });
-        if (result == null) {
-          return makeErrorResponse(request.requestId, 'AI provider returned no result.', 'INTERNAL_ERROR');
-        }
-        return makeSuccessResponse(request.requestId, {
-          response: typeof result === 'string' ? result : String(result),
-          provider: config.ai?.provider ?? 'claude',
-        });
-      } catch (err) {
-        return makeErrorResponse(request.requestId, `AI request failed: ${err.message}`, 'INTERNAL_ERROR');
+      const { answer, problem } = await askAi(prompt, { config, aiEnabled: true, interactive: false });
+      if (!answer) {
+        return makeErrorResponse(request.requestId, `AI request failed: ${problem}`, 'INTERNAL_ERROR');
       }
+      return makeSuccessResponse(request.requestId, {
+        response: [answer, problem].filter(Boolean).join('\n\n'),
+        provider: config.ai?.provider ?? 'claude',
+      });
     }
     default:
       return makeErrorResponse(

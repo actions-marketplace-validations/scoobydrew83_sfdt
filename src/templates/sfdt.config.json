@@ -26,7 +26,11 @@
       "impactingTypes": ["ApexClass", "ApexTrigger", "Flow"],
       "downgradeTestsOnNonProd": true,
       "useRelevantTests": false,
-      "assumeProd": false
+      "assumeProd": false,
+      "overwriteGuard": "warn"
+    },
+    "advisories": {
+      "failOn": []
     }
   },
   "features": {
@@ -48,9 +52,7 @@
     "headersEnv": {},
     "timeoutMs": 300000,
     "agent": {
-      "enabled": false,
-      "maxTurns": 3,
-      "allowWrite": false
+      "maxTurns": 3
     }
   },
   "notifications": {
@@ -60,17 +62,7 @@
       "enabled": false
     }
   },
-  "plugins": [],
-  "pluginOptions": {
-    "autoDiscover": false
-  },
   "mcp": {
-    "enabled": false,
-    "salesforce": {
-      "transport": "stdio",
-      "command": "sf",
-      "args": ["mcp", "start"]
-    },
     "parking": {
       "enabled": true,
       "thresholdBytes": 51200,
@@ -96,10 +88,12 @@
     "licenseWarnThreshold": 0.75,
     "inactiveUserDays": 90,
     "minApiVersion": 45,
-    "apiVersionWarnBehind": 0,
+    "apiVersionWarnBehind": 8,
     "fieldDescriptionMaxMissing": 0,
     "connectedAppFlagPermissive": true,
-    "soapLoginLookbackDays": 30
+    "soapLoginLookbackDays": 30,
+    "oauthFlowLookbackDays": 30,
+    "archiveRetentionDays": 400
   },
   "monitoring": {
     "backupDir": "monitoring-backup",
@@ -108,7 +102,9 @@
     "healthMinScore": 80,
     "orgInfoTrialWarnDays": 14,
     "deployHistoryLookback": 20,
-    "deprecatedApiLookbackDays": 7
+    "deprecatedApiLookbackDays": 7,
+    "recordGrowthWarnPercent": 25,
+    "recordGrowthMinRecords": 10000
   },
   "docs": {
     "outputDir": "docs",
@@ -133,7 +129,7 @@
     "poolSize": 0
   },
   "ci": {
-    "authMethod": "sfdx-url",
+    "authMethod": "jwt",
     "environment": "production",
     "runner": "npx"
   }

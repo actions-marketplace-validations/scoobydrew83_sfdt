@@ -1,5 +1,5 @@
-// Storage is injected and defaults are embedded so this module stays free
-// of chrome.* and bundler-side JSON imports.
+// Portions derived from SF Flow Utility Toolkit (c) 2026 Mark Jones,
+// MIT License. See THIRD_PARTY_NOTICES.md.
 
 import { DEFAULT_PREFIXES, ICON_TO_TYPE } from './api-name-defaults.js';
 import type { PrefixEntry } from './api-name-defaults.js';
@@ -131,8 +131,6 @@ export class ApiNameLibrary {
     return JSON.stringify(file, null, 2);
   }
 
-  // Returns a generated API name, or null when the prefix is unknown so the
-  // caller can decide whether to fall back to the bare label.
   expand(label: string, typeName: string, pattern: NamingPattern): string | null {
     if (!label || !label.trim()) return null;
     const entry = this.getByType(typeName);

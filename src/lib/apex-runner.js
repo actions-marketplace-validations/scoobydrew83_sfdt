@@ -1,8 +1,9 @@
 import os from 'os';
 import path from 'path';
 import fs from 'fs-extra';
-import { execa } from 'execa';
+import { execa } from './exec.js';
 import { query, safeParse } from './org-query.js';
+import { getOrgUsername } from './org-session.js';
 
 /**
  * Apex observability runner — trace flags, debug log retrieve/watch, and
@@ -85,8 +86,12 @@ async function sfJson(args) {
 
 /** Resolve the username the org alias is authenticated as. */
 export async function getDefaultUsername(orgAlias) {
-  const result = await sfJson(['org', 'display', '--target-org', orgAlias, '--json']);
-  const username = result?.username;
+  let username;
+  try {
+    username = await getOrgUsername(orgAlias);
+  } catch (err) {
+    throw sfError(err);
+  }
   if (!username) throw new Error(`Could not resolve the username for org "${orgAlias}".`);
   return username;
 }
@@ -272,11 +277,10 @@ export async function listLogs(orgAlias, { limit = 20, user } = {}) {
 export async function getLog(orgAlias, logId, { outputFile } = {}) {
   if (!logId) throw new Error('A debug log Id is required.');
   const result = await sfJson(['apex', 'get', 'log', '--log-id', logId, '--target-org', orgAlias, '--json']);
-  // plugin-apex has returned both [{ log }] and { log } shapes across versions.
+  // GUARD(test: test/lib/apex-runner.test.js::handles the array result shape): sf apex get log returns two shapes across versions
   const body = Array.isArray(result) ? (result[0]?.log ?? '') : (result?.log ?? '');
   if (outputFile) {
-    // 0600: a debug log can carry org data, and --output is often pointed at a
-    // shared dir (/tmp). Default 0644 would leave it world-readable there.
+    // GUARD(test: test/lib/apex-runner.test.js::handles the object result shape and writes --output raw, owner-only): a debug log holds org data and must be 0600
     await fs.outputFile(outputFile, body, { mode: 0o600 });
   }
   return { org: orgAlias, id: logId, lengthBytes: Buffer.byteLength(body, 'utf8'), log: body, outputFile: outputFile ?? null };
@@ -325,7 +329,7 @@ export async function watchLogs(orgAlias, options = {}, deps = {}) {
     await sleep(intervalMs);
     if (timedOut()) break;
     const { logs } = await list(orgAlias, { limit: 200 });
-    // Oldest-first so a tail reads chronologically.
+    // GUARD(test: test/lib/apex-runner.test.js::streams only logs newer than the watch start, oldest-first): a tail must read oldest first
     const fresh = logs.filter((l) => !seen.has(l.id)).reverse();
     for (const meta of fresh) {
       if (collected.length >= maxLogs) break;
@@ -364,8 +368,7 @@ export async function runAnonymous(orgAlias, { file, code } = {}) {
     await fs.writeFile(apexFile, code);
   }
   try {
-    // `sf apex run` exits non-zero on compile/runtime failure but still emits
-    // its JSON envelope on stdout — capture it either way (reject: false).
+    // GUARD(test: test/lib/apex-runner.test.js::returns diagnostics for a successful run from a file): sf apex run exits non-zero yet prints its result
     const proc = await execa('sf', ['apex', 'run', '--file', apexFile, '--target-org', orgAlias, '--json'], {
       reject: false,
     });

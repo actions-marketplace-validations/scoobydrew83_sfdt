@@ -32,10 +32,13 @@ vi.mock('fs-extra', () => ({
     readJson: vi.fn().mockRejectedValue(new Error('ENOENT')),
     readdir: vi.fn().mockResolvedValue([]),
     readFile: vi.fn().mockResolvedValue(''),
+    realpath: vi.fn().mockImplementation(async (p) => p),
     writeFile: vi.fn().mockResolvedValue(undefined),
     outputJson: vi.fn().mockResolvedValue(undefined),
     writeJson: vi.fn().mockResolvedValue(undefined),
     ensureDir: vi.fn().mockResolvedValue(undefined),
+    lstat: async () => ({}),
+    mkdir: async () => {},
     stat: vi.fn().mockResolvedValue({ mtime: new Date(), size: 0, isDirectory: () => false }),
     remove: vi.fn().mockResolvedValue(undefined),
   },
@@ -60,7 +63,6 @@ const MOCK_CONFIG = {
   features: {},
 };
 
-// Default sf CLI behaviour: types list + ApexClass members.
 function mockSfHappyPath() {
   execa.mockImplementation(async (_bin, args = []) => {
     if (args.includes('metadata-types')) {
@@ -101,8 +103,6 @@ beforeEach(() => {
   fs.readJson.mockRejectedValue(new Error('ENOENT'));
   mockSfHappyPath();
 });
-
-// ─── GET /api/manifest/discover-org ──────────────────────────────────────────
 
 describe('GET /api/manifest/discover-org', () => {
   it('requires an org', async () => {
@@ -166,7 +166,7 @@ describe('GET /api/manifest/discover-org', () => {
 
   it('ignores a stale scan snapshot', async () => {
     fs.readJson.mockResolvedValue({
-      timestamp: new Date(Date.now() - 60 * 60 * 1000).toISOString(), // 1h old > 15m TTL
+      timestamp: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
       org: 'dev',
       inventory: { ApexClass: ['Cached'] },
     });
@@ -215,8 +215,6 @@ describe('GET /api/manifest/discover-org', () => {
     expect(res.body.error).toMatch(/org unreachable/);
   });
 });
-
-// ─── POST /api/manifest/render ───────────────────────────────────────────────
 
 describe('POST /api/manifest/render', () => {
   it('renders additive XML through renderPackageXml', async () => {
@@ -304,8 +302,6 @@ describe('POST /api/manifest/render', () => {
   });
 });
 
-// ─── POST /api/manifest/save ─────────────────────────────────────────────────
-
 describe('POST /api/manifest/save', () => {
   it('saves a new additive rl-<name>-package.xml', async () => {
     const res = await request(app)
@@ -373,7 +369,6 @@ describe('POST /api/manifest/save', () => {
       });
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ ok: true, added: 3, path: 'manifest/release/rl-1.0.0-package.xml' });
-    // One read + one write, not one round trip per component.
     expect(fs.readFile).toHaveBeenCalledTimes(1);
     expect(fs.writeFile).toHaveBeenCalledTimes(1);
     const written = fs.writeFile.mock.calls[0][1];
@@ -417,5 +412,42 @@ describe('POST /api/manifest/save', () => {
       .set('X-SFDT-CSRF', 'wrong-token')
       .send({ name: '1.2.3', items: [{ type: 'ApexClass', member: 'Foo' }] });
     expect(res.status).toBe(403);
+  });
+});
+
+describe('dashboard manifest routes without a project sourceApiVersion', () => {
+  let bareApp;
+  let bareCsrf;
+  let CURRENT_API_VERSION;
+  beforeAll(async () => {
+    ({ CURRENT_API_VERSION } = await import('../helpers/current-api-version.js'));
+    const { sourceApiVersion: _omit, ...noVersion } = MOCK_CONFIG;
+    bareApp = createGuiApp(noVersion, '0.0.0', 7654);
+    bareCsrf = (await request(bareApp).get('/api/csrf-token')).body.token;
+  });
+
+  it("U178: /api/manifest/render uses the api-version registry value, not '63.0'", async () => {
+    const res = await request(bareApp)
+      .post('/api/manifest/render')
+      .set('X-SFDT-CSRF', bareCsrf)
+      .send({ items: [{ type: 'ApexClass', member: 'Foo' }] });
+    expect(res.status).toBe(200);
+    expect(res.body.xml).toContain(`<version>${CURRENT_API_VERSION}</version>`);
+  });
+
+  it("U178: /api/manifest/save and /api/compare/manifest use the registry value, not '63.0'", async () => {
+    const saved = await request(bareApp)
+      .post('/api/manifest/save')
+      .set('X-SFDT-CSRF', bareCsrf)
+      .send({ name: '9.9.9', items: [{ type: 'ApexClass', member: 'Foo' }] });
+    expect(saved.status).toBe(200);
+    expect(fs.writeFile.mock.calls[0][1]).toContain(`<version>${CURRENT_API_VERSION}</version>`);
+
+    const compared = await request(bareApp)
+      .post('/api/compare/manifest')
+      .set('X-SFDT-CSRF', bareCsrf)
+      .send({ items: [{ type: 'ApexClass', member: 'Foo' }] });
+    expect(compared.status).toBe(200);
+    expect(compared.body.xml).toContain(`<version>${CURRENT_API_VERSION}</version>`);
   });
 });

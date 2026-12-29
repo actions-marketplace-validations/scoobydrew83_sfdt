@@ -47,7 +47,7 @@ describe('shapeTestResults', () => {
     expect(out.passed).toBe(1);
     expect(out.failed).toBe(2);
     expect(out.skipped).toBe(1);
-    expect(out.failures.map((f) => f.name)).toEqual(['CTest.c', 'MyTest.testX']); // sorted
+    expect(out.failures.map((f) => f.name)).toEqual(['CTest.c', 'MyTest.testX']);
     expect(out.failures[0]!.message).toBe('no compile');
   });
 
@@ -71,8 +71,6 @@ describe('apex-test-runner feature', () => {
   beforeEach(clearBody);
 
   it('submits a run, polls for completion, and renders counts + failures', async () => {
-    // A realistic 18-char Salesforce AsyncApexJob id (707 prefix) — the runner now
-    // validates the id format before interpolating it into SOQL.
     const apiRequest = vi.fn((_method: string, _endpoint: string, _body?: unknown) => Promise.resolve('707000000000000001'));
     const toolingQuery = vi.fn(async (soql: string) => {
       if (soql.includes('ApexTestRunResult')) {
@@ -102,6 +100,21 @@ describe('apex-test-runner feature', () => {
     expect(text).toContain('1 passed · 1 failed');
     expect(text).toContain('MyTest.testX');
     expect(text).toContain('kaboom');
+  });
+
+  it('V10: labels the tool as superseded and links to the Web Console documentation', async () => {
+    const feature = createApexTestRunnerFeature({ api: fakeApi({}), pollIntervalMs: 0 });
+    await feature.onActivate?.();
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('superseded by Web Console');
+    expect(text).toContain('a future release');
+    const link = [...document.querySelectorAll('a')].find((a) => a.textContent === 'Open Web Console guide')!;
+    expect(link).toBeTruthy();
+    expect(link.getAttribute('href')).toBe(
+      'https://developer.salesforce.com/docs/platform/webconsole/guide/webconsole-apex-tests.html',
+    );
+    expect(link.getAttribute('target')).toBe('_blank');
+    expect(link.getAttribute('rel')).toContain('noopener');
   });
 
   it('errors when Salesforce returns no run id', async () => {

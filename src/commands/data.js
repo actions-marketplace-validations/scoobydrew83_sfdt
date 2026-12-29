@@ -11,7 +11,7 @@ import {
   bulkLoadDataSet,
   listDataSets,
   readQueries,
-  extractSObject,
+  planDataSetDelete,
 } from '../lib/data-runner.js';
 import { resolveExitCode } from '../lib/exit-codes.js';
 import { emitJson, emitJsonError } from '../lib/output.js';
@@ -72,13 +72,7 @@ function makeDeleteAction() {
       const config = await loadConfig();
       const org = resolveOrg(config, options);
 
-      // Guard BEFORE the prompt: if the org is refused there is nothing to ask
-      // about. Bulk delete is the most destructive operation this CLI has — it
-      // removes every record the set's queries match — so it should not be the
-      // one write that is easier to run against production than a permission
-      // grant. The confirmation below is deliberately NOT replaced by the shared
-      // `confirmChange`: it prints the actual queries and the objects they
-      // resolve to, and that blast-radius preview is the part worth keeping.
+      // GUARD(test: test/commands/data.test.js::refuses BEFORE prompting): bulk delete: production guard first, own blast-radius prompt
       await guardProduction(org, options, 'bulk-delete records in it');
 
       if (!options.yes) {
@@ -89,11 +83,19 @@ function makeDeleteAction() {
             `Refusing to bulk-delete data set "${setName}" on ${org} without confirmation — re-run with --yes to proceed.`,
           );
         }
-        const queries = await readQueries(config, setName);
-        const targets = [...new Set(queries.map(extractSObject).filter(Boolean))];
+        // GUARD(test: test/commands/data-delete-preview.test.js::U125: with a child subquery, the prompt names Account): prompt must name the object really deleted
+        const plan = planDataSetDelete(await readQueries(config, setName));
+        const targets = [...new Set(plan.filter((p) => !p.skip).map((p) => p.sobject))];
+        const skipped = plan.filter((p) => p.skip);
         console.log(chalk.yellow(`\n⚠  This will BULK DELETE records on ${chalk.bold(org)} for data set "${setName}":`));
-        for (const q of queries) console.log(chalk.dim(`     ${q}`));
+        for (const p of plan) {
+          console.log(chalk.dim(`     ${p.query}`));
+          console.log(p.skip ? chalk.red(`       → skipped: ${p.skip}`) : chalk.dim(`       → deletes ${p.sobject} records`));
+        }
         console.log(chalk.yellow(`   Objects affected: ${targets.join(', ') || '(none resolved)'}`));
+        if (skipped.length) {
+          console.log(chalk.red(`   ${skipped.length} ${skipped.length === 1 ? 'query' : 'queries'} will be skipped; nothing is deleted for ${skipped.length === 1 ? 'it' : 'them'}, and the run exits 1.`));
+        }
         const { confirmed } = await inquirer.prompt([
           { type: 'confirm', name: 'confirmed', message: `Delete these records on ${org}?`, default: false },
         ]);
@@ -124,11 +126,7 @@ function makeDeleteAction() {
         throw err;
       }
       if (jsonMode) {
-        // deleteDataSet records per-sobject failures and skips WITHOUT throwing,
-        // so signal partial completion when any query errored or was skipped —
-        // a machine consumer (CI checking `status === 'success'`) must not treat
-        // an incomplete delete as clean. The counts let them branch without
-        // iterating sobjects[].
+        // GUARD(test: test/commands/data.test.js::reports skippedCount in --json when a query was skipped): partial delete must be visible to machines
         emitJson({
           ...result,
           skippedCount: skipped.length,
@@ -139,10 +137,12 @@ function makeDeleteAction() {
           console.warn(chalk.red(`⚠ ${errored.length} sobject delete(s) FAILED — see the "error" entries in the result below.`));
         }
         if (skipped.length) {
-          console.warn(chalk.yellow(`⚠ ${skipped.length} query(ies) were skipped (could not parse the sObject from the FROM clause); their records were NOT deleted.`));
+          console.warn(chalk.yellow(`⚠ ${skipped.length} query(ies) were skipped (see each "reason" in the result below); their records were NOT deleted.`));
         }
         console.log(chalk.green(`\n${JSON.stringify(result, null, 2)}`));
       }
+      // GUARD(test: test/commands/data.test.js::U164: exits 1 when an object was not deleted, like data load): records left behind must exit 1
+      if (errored.length || skipped.length) process.exitCode = 1;
     } catch (err) {
       if (jsonMode) {
         emitJsonError(err);
@@ -196,10 +196,7 @@ function makeLoadAction() {
       const config = await loadConfig();
       const org = resolveOrg(config, options);
 
-      // `load` inserts or UPSERTS. An upsert overwrites existing records, which
-      // is not obviously safer than the operations that were already gated —
-      // and `delete`, its sibling, has demanded a confirmation since it shipped.
-      // Same two brakes here, so the rule is uniform rather than incidental.
+      // GUARD(test: test/commands/data.test.js::asks the production guard before writing anything): upsert overwrites records; needs both brakes
       await guardProduction(org, options, 'insert or overwrite records in it');
       const ok = await confirmChange(
         `load data set "${setName}" into ${org}`,
@@ -226,6 +223,8 @@ function makeLoadAction() {
         errored = (result.operations ?? []).filter((o) => o.status === 'error');
         if (errored.length) {
           spinner?.warn(`Load finished with issues: ${setName} (${errored.length} failed)`);
+        } else if (runOpts.async) {
+          spinner?.succeed(`Load queued: ${setName} — follow each job with the "resume" command in the result`);
         } else {
           spinner?.succeed(`Load complete: ${setName}`);
         }
@@ -241,9 +240,7 @@ function makeLoadAction() {
         emitJson(payload);
       } else {
         if (unmatched.length) {
-          // A fieldMap key that matched no CSV column is a silent no-op at load
-          // time: the column keeps its original header and the field simply
-          // does not populate. Say so loudly.
+          // GUARD(test: test/commands/data.test.js::warns about fieldMap keys that matched no CSV column): unmatched fieldMap key is a silent no-op
           console.warn(chalk.yellow(`⚠ fieldMap key(s) matched no CSV column: ${[...new Set(unmatched)].join(', ')}`));
         }
         if (errored.length) {
@@ -254,7 +251,6 @@ function makeLoadAction() {
       if (errored.length) process.exitCode = 1;
     } catch (err) {
       if (jsonMode) {
-        // emitJsonError sets the exit code itself.
         emitJsonError(err);
       } else {
         console.error(chalk.red(`Load failed: ${err.message}`));

@@ -1,7 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
-// Mock flow-core's runFlowQuality so this feature test asserts the wiring + render,
-// not flow-core's scoring (that's covered in flow-core's own tests).
 vi.mock('@sfdt/flow-core', async (importActual) => ({
   ...(await importActual()),
   runFlowQuality: vi.fn(() => ({
@@ -52,11 +50,25 @@ describe('flow-quality feature (Direct)', () => {
     expect(vi.mocked(runFlowQuality)).toHaveBeenCalledWith({ label: 'My Flow' }, { flowApiName: 'My_Flow' });
     expect(document.body.textContent).toContain('Good');
     expect(document.body.textContent).toContain('high: 1');
-    // Full report: issue family, affected element, recommendation, and dependency.
     expect(document.body.textContent).toContain('Missing fault paths');
     expect(document.body.textContent).toContain('Create Account');
     expect(document.body.textContent).toContain('Add a fault connector.');
     expect(document.body.textContent).toContain('MyController');
+  });
+
+  it("U095: scores against the org's API version from the session client", async () => {
+    const getFlowMetadata = vi.fn(async () => ({ Metadata: { label: 'My Flow' } }));
+    const api = { getFlowMetadata, apiVersion: 'v69.0' } as unknown as SalesforceApiClient;
+    const feature = createFlowQualityFeature({ api });
+    await feature.onActivate?.();
+    (document.querySelector('input[type="text"]') as HTMLInputElement).value = 'My_Flow';
+    scanBtn().click();
+
+    await vi.waitFor(() => expect(vi.mocked(runFlowQuality)).toHaveBeenCalled());
+    expect(vi.mocked(runFlowQuality)).toHaveBeenLastCalledWith(
+      { label: 'My Flow' },
+      { flowApiName: 'My_Flow', currentApiVersion: 'v69.0' },
+    );
   });
 
   it('requires a Flow name and never calls the API when empty', async () => {
@@ -94,7 +106,6 @@ describe('flow-quality feature (Direct)', () => {
     const explore = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Explore'));
     expect(explore).toBeTruthy();
     explore!.click();
-    // flow-core 'ApexAction' maps to the MetadataComponent type 'ApexClass'.
     expect(onExploreDependency).toHaveBeenCalledWith({ type: 'ApexClass', name: 'MyController' });
   });
 

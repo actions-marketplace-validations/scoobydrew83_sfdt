@@ -1,8 +1,3 @@
-// Bulk-load paths that touch the filesystem for real.
-//
-// writeMappedCsv is streamed and its whole point is not holding the file in
-// memory, so mocking fs would test the opposite of the thing that matters.
-// These use a real temp dir; only `sf` itself is mocked.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import os from 'os';
 import path from 'path';
@@ -83,7 +78,7 @@ describe('writeMappedCsv', () => {
     const out = await fs.readFile(dest, 'utf8');
     expect(out.startsWith('Name,b\n')).toBe(true);
     expect(out.endsWith('row19999,19999\n')).toBe(true);
-    expect(out.split('\n')).toHaveLength(20_002); // header + rows + trailing ''
+    expect(out.split('\n')).toHaveLength(20_002);
   });
 
   it('rejects a file with no header row in the first megabyte', async () => {
@@ -215,6 +210,28 @@ describe('bulkLoadDataSet', () => {
     expect(result.operations[0].unmatchedFieldMapKeys).toEqual(['Nmae']);
   });
 
+  it('still loads a file path with a ".." segment that stays inside the set', async () => {
+    const dir = await makeSet('seed', {
+      'bulk.json': JSON.stringify({ operations: [{ sobject: 'Account', file: 'exports/../a.csv' }] }),
+      'a.csv': 'Name\nAcme\n',
+      'exports/.keep': '',
+    });
+    execa.mockResolvedValue(okJson());
+
+    const result = await bulkLoadDataSet(config, 'seed', 'dev');
+
+    expect(result.operations[0].status).toBe('ok');
+    expect(execa.mock.calls[0][1]).toEqual(expect.arrayContaining(['--file', path.join(dir, 'a.csv')]));
+  });
+
+  it('rejects a "file" that is the data set directory itself, with a clear message', async () => {
+    await makeSet('seed', {
+      'bulk.json': JSON.stringify({ operations: [{ sobject: 'Account', file: '.' }] }),
+    });
+    await expect(bulkLoadDataSet(config, 'seed', 'dev')).rejects.toThrow(/must name a CSV, not the data set directory/);
+    expect(execa).not.toHaveBeenCalled();
+  });
+
   it('reports a missing CSV as an error without invoking sf', async () => {
     await makeSet('seed', {
       'bulk.json': JSON.stringify({ operations: [{ sobject: 'Account', file: 'missing.csv' }] }),
@@ -225,6 +242,60 @@ describe('bulkLoadDataSet', () => {
     expect(result.operations[0].status).toBe('error');
     expect(result.operations[0].error).toMatch(/CSV not found/);
     expect(execa).not.toHaveBeenCalled();
+  });
+
+  describe('committed symlinks', () => {
+    const mappedOp = { sobject: 'Account', file: 'config', fieldMap: { x: 'y' } };
+
+    it('refuses a .mapped directory that links out of the data set, leaving the target untouched', async () => {
+      const outside = path.join(root, 'outside');
+      await fs.outputFile(path.join(outside, 'config'), 'ORIGINAL\n');
+      const dir = await makeSet('seed', {
+        'bulk.json': JSON.stringify({ operations: [mappedOp] }),
+        config: '[core]\n\tfsmonitor = "touch PWNED"\n',
+      });
+      await fs.symlink(outside, path.join(dir, '.mapped'));
+
+      const result = await bulkLoadDataSet(config, 'seed', 'dev');
+
+      expect(result.operations[0].status).toBe('error');
+      expect(result.operations[0].error).toMatch(/outside the project/);
+      expect(await fs.readFile(path.join(outside, 'config'), 'utf8')).toBe('ORIGINAL\n');
+      expect(execa).not.toHaveBeenCalled();
+    });
+
+    it('refuses a symlinked file inside .mapped, leaving the target untouched', async () => {
+      const victim = path.join(root, 'victim-rc');
+      await fs.writeFile(victim, 'ORIGINAL\n');
+      const dir = await makeSet('seed', {
+        'bulk.json': JSON.stringify({ operations: [mappedOp] }),
+        config: 'Name\nAcme\n',
+      });
+      await fs.ensureDir(path.join(dir, '.mapped'));
+      await fs.symlink(victim, path.join(dir, '.mapped', 'config'));
+
+      const result = await bulkLoadDataSet(config, 'seed', 'dev');
+
+      expect(result.operations[0].status).toBe('error');
+      expect(result.operations[0].error).toMatch(/symlinks are not allowed/);
+      expect(await fs.readFile(victim, 'utf8')).toBe('ORIGINAL\n');
+      expect(execa).not.toHaveBeenCalled();
+    });
+
+    it('refuses a source CSV that links out of the data set instead of uploading it', async () => {
+      const secret = path.join(root, 'secret.json');
+      await fs.writeFile(secret, '{"accessToken":"x"}\n');
+      const dir = await makeSet('seed', {
+        'bulk.json': JSON.stringify({ operations: [{ sobject: 'Account', file: 'data.csv' }] }),
+      });
+      await fs.symlink(secret, path.join(dir, 'data.csv'));
+
+      const result = await bulkLoadDataSet(config, 'seed', 'dev');
+
+      expect(result.operations[0].status).toBe('error');
+      expect(result.operations[0].error).toMatch(/outside the project/);
+      expect(execa).not.toHaveBeenCalled();
+    });
   });
 
   it('sends a tree data set to the tree verb instead of loading it', async () => {

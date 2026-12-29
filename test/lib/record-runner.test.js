@@ -14,6 +14,8 @@ import {
   getRecord,
   editRecord,
   cloneRecord,
+  apiVersion,
+  describeForEdit,
 } from '../../src/lib/record-runner.js';
 
 const REC = '001800000000001AAA';
@@ -55,9 +57,18 @@ describe('isRecordId', () => {
   it('accepts 15 and 18 character ids and rejects the rest', () => {
     expect(isRecordId(REC)).toBe(true);
     expect(isRecordId('001800000000001')).toBe(true);
-    expect(isRecordId('000000000000000')).toBe(false); // the null Id
+    expect(isRecordId('000000000000000')).toBe(false);
     expect(isRecordId('nope')).toBe(false);
     expect(isRecordId(null)).toBe(false);
+  });
+});
+
+describe('apiVersion', () => {
+  it('U137: a project without sourceApiVersion gets the api-version registry value, not v62.0', async () => {
+    const { CURRENT_REST_API_VERSION } = await import('../helpers/current-api-version.js');
+    expect(apiVersion({})).toBe(CURRENT_REST_API_VERSION);
+    expect(apiVersion({ sourceApiVersion: 'not-a-version' })).toBe(CURRENT_REST_API_VERSION);
+    expect(apiVersion({ sourceApiVersion: 62 })).toBe('v62.0');
   });
 });
 
@@ -111,7 +122,6 @@ describe('getRecord', () => {
     expect(byName.Formula__c.editable).toBe(false);
     expect(byName.Formula__c.reason).toBe('formula');
     expect(byName.Locked__c.reason).toBe('no-permission');
-    // Nothing is dropped from the view — the same rule the browser follows.
     expect(r.fields).toHaveLength(DESCRIBE.fields.length);
   });
 
@@ -128,8 +138,6 @@ describe('getRecord', () => {
 });
 
 describe('a write describes the object ONCE', () => {
-  // editRecord used to call getRecord (which describes) and then describe
-  // again — two of the largest payloads in the API, per write, for one answer.
   const describeCalls = () =>
     orgRest.mock.calls.filter(([, url]) => String(url).includes('/describe')).length;
 
@@ -205,7 +213,6 @@ describe('editRecord', () => {
 
   it('never PATCHes a field absent from the record payload (field-level security)', async () => {
     const writes = [];
-    // Hidden__c is in the describe but not in the record the org returned.
     const describeWithHidden = { ...DESCRIBE, fields: [...DESCRIBE.fields, field({ name: 'Hidden__c' })] };
     orgRest.mockImplementation(async (org, url, opts) => {
       if (opts?.method) { writes.push(opts); return null; }
@@ -216,6 +223,32 @@ describe('editRecord', () => {
     const r = await editRecord(config, REC, { Name: 'New' }, { org: 'dev' });
     expect(r.changed).toEqual(['Name']);
     expect(writes[0].body).not.toHaveProperty('Hidden__c');
+  });
+});
+
+describe('skip assignment rules', () => {
+  it('U139: edit sends Sforce-Auto-Assign: FALSE, as sf data update record --skip-assignment-rules does', async () => {
+    const writes = [];
+    routeRest({ onWrite: (url, opts) => { writes.push(opts); return null; } });
+    const r = await editRecord(config, REC, { Name: 'New Corp' }, { org: 'dev', skipAssignmentRules: true });
+    expect(r.outcome).toBe('saved');
+    expect(writes[0].headers).toEqual({ 'Sforce-Auto-Assign': 'FALSE' });
+  });
+
+  it('U139: clone sends Sforce-Auto-Assign: FALSE, as sf data create record --skip-assignment-rules does', async () => {
+    const writes = [];
+    routeRest({ onWrite: (url, opts) => { writes.push(opts); return { id: 'x' }; } });
+    await cloneRecord(config, REC, {}, { org: 'dev', skipAssignmentRules: true });
+    expect(writes[0].headers).toEqual({ 'Sforce-Auto-Assign': 'FALSE' });
+  });
+
+  it('U139: without the option no header is sent, and a dry run shows the header it would send', async () => {
+    const writes = [];
+    routeRest({ onWrite: (url, opts) => { writes.push(opts); return null; } });
+    await editRecord(config, REC, { Name: 'New Corp' }, { org: 'dev' });
+    expect(writes[0].headers).toBeUndefined();
+    const dry = await editRecord(config, REC, { Name: 'Other' }, { org: 'dev', dryRun: true, skipAssignmentRules: true });
+    expect(dry.headers).toEqual({ 'Sforce-Auto-Assign': 'FALSE' });
   });
 });
 
@@ -245,5 +278,51 @@ describe('cloneRecord', () => {
     const r = await cloneRecord(config, REC, {}, { org: 'dev', dryRun: true });
     expect(r.outcome).toBe('dry-run');
     expect(writes).toHaveLength(0);
+  });
+});
+
+describe('sobject is validated before it reaches a REST path (issue #23, H-1)', () => {
+  const config = { apiVersion: '62.0' };
+  const RECORD_ID = '001800000000001AAA';
+
+  const TRAVERSALS = [
+    ['tooling sObject write', '../tooling/sobjects/ApexClass'],
+    ['tooling query read',    '../tooling/query?q=SELECT+Id,Body+FROM+ApexClass&z='],
+    ['separator',             'Account/../ApexClass'],
+    ['leading dot',           '.hidden'],
+    ['query string',          'Account?x='],
+  ];
+
+  beforeEach(() => vi.mocked(orgRest).mockReset());
+
+  it.each(TRAVERSALS)('getRecord refuses %s without calling the org', async (_label, sobject) => {
+    await expect(getRecord(config, RECORD_ID, { org: 'dev', sobject }))
+      .rejects.toThrow(/not a valid object API name/);
+    expect(orgRest).not.toHaveBeenCalled();
+  });
+
+  it('still accepts a legitimate custom object', async () => {
+    vi.mocked(orgRest)
+      .mockResolvedValueOnce({ name: 'My_Object__c', label: 'My Object', fields: [] })
+      .mockResolvedValueOnce({ Id: RECORD_ID });
+    await expect(getRecord(config, RECORD_ID, { org: 'dev', sobject: 'My_Object__c' }))
+      .resolves.toBeTruthy();
+    expect(orgRest).toHaveBeenCalled();
+  });
+});
+
+describe('guarded workarounds', () => {
+  it('an object name with dot segments never reaches the org', async () => {
+    for (const sobject of ['../tooling/sobjects/ApexClass', 'Account/../..']) {
+      await expect(getRecord(config, REC, { org: 'dev', sobject })).rejects.toThrow(/not a valid object API name/);
+      await expect(describeForEdit('dev', sobject, config)).rejects.toThrow(/not a valid object API name/);
+    }
+    expect(orgRest).not.toHaveBeenCalled();
+  });
+
+  it('the body is an ordinary object that can be turned into text', async () => {
+    routeRest();
+    const { body } = await editRecord(config, REC, { Name: 'X' }, { org: 'dev', dryRun: true });
+    expect(`${body}`).toBe('[object Object]');
   });
 });

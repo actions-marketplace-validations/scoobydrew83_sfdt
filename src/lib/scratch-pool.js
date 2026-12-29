@@ -1,7 +1,8 @@
 import path from 'path';
 import fs from 'fs-extra';
-import { execa } from 'execa';
+import { execa } from './exec.js';
 import { safeParse } from './org-query.js';
+import { assertOwnFile } from './safe-path.js';
 
 /**
  * Scratch org and pool management.
@@ -24,15 +25,70 @@ export function buildCreateArgs({ definitionFile, alias, durationDays }) {
   return args;
 }
 
+/**
+ * Salesforce's workaround for scratch org signup error C-1016 on a Dev Hub
+ * authorised through an External Client App: signup cannot copy that app into
+ * the new org, so sign up through the built-in PlatformCLI app instead. Values
+ * as the Salesforce CLI's own C-1016 message gives them (@salesforce/core,
+ * scratchOrgErrorCodes `action.C-1016`).
+ */
+export const ECA_SIGNUP_WORKAROUND = Object.freeze({
+  SF_SCRATCH_SIGNUP_CONNECTED_APP: 'PlatformCLI',
+  SF_SCRATCH_SIGNUP_CALLBACK_URL: 'http://localhost:1717/OauthRedirect',
+});
+
+const ECA_SIGNUP_ERROR = 'C-1016';
+
+/**
+ * If `err` is a failed `sf org create scratch --json` whose envelope reports
+ * signup error C-1016, return an Error that keeps sf's explanation and adds the
+ * External Client App workaround (or, when both variables are already set,
+ * says so). Returns null for every other failure, so callers rethrow as-is.
+ * The CLI's own hint only exists in newer releases; this covers older ones too.
+ */
+export function explainCreateFailure(err, env = process.env) {
+  const envelope = safeParse(err?.stdout);
+  if (!envelope || typeof envelope !== 'object') return null;
+  const actions = Array.isArray(envelope.actions) ? envelope.actions.map(String) : [];
+  const text = [envelope.message, ...actions].map((t) => String(t ?? '')).join('\n');
+  if (!new RegExp(`\\b${ECA_SIGNUP_ERROR}\\b`).test(text)) return null;
+
+  const names = Object.keys(ECA_SIGNUP_WORKAROUND);
+  const alreadySet = names.every((name) => env[name]);
+  const lines = [`Scratch org signup failed with error ${ECA_SIGNUP_ERROR}: ${envelope.message ?? 'no message from sf'}`];
+  if (alreadySet) {
+    lines.push(
+      `${names.join(' and ')} are already set (${names.map((n) => `${n}=${env[n]}`).join(', ')}), so this is not the ` +
+        'External Client App case they work around. Check the Dev Hub\'s connected app configuration with your Salesforce admin.',
+    );
+  } else {
+    lines.push(
+      'If your Dev Hub is authorised through an External Client App, scratch org signup cannot copy that app into ' +
+        "the new org. Salesforce's workaround is to sign up through its built-in PlatformCLI app: set these " +
+        'environment variables and run the command again:',
+      '',
+      ...names.map((name) => `  ${name}=${ECA_SIGNUP_WORKAROUND[name]}`),
+    );
+  }
+  const explained = new Error(lines.join('\n'), { cause: err });
+  explained.signupErrorCode = ECA_SIGNUP_ERROR;
+  if (Number.isInteger(err?.exitCode)) explained.exitCode = err.exitCode;
+  return explained;
+}
+
 /** Create a scratch org from the configured definition file. */
 export async function createScratch(config, { alias, durationDays } = {}) {
   const definitionFile = config.scratch?.definitionFile ?? 'config/project-scratch-def.json';
   const duration = durationDays ?? config.scratch?.durationDays ?? 7;
-  const result = await execa('sf', buildCreateArgs({ definitionFile, alias, durationDays: duration }));
+  let result;
+  try {
+    result = await execa('sf', buildCreateArgs({ definitionFile, alias, durationDays: duration }));
+  } catch (err) {
+    throw explainCreateFailure(err) ?? err;
+  }
   const parsed = safeParse(result.stdout);
   if (!parsed) {
-    // The org may already have been created; surface a clear, actionable error
-    // instead of a raw SyntaxError so the user can reconcile via `sf org list`.
+    // GUARD(test: test/lib/scratch-pool.test.js::says that the org may exist and where to look): the org may exist although the answer could not be read
     throw new Error(`Unparseable output from 'sf org create scratch' (the org may exist — check 'sf org list'): ${String(result.stdout).slice(0, 200)}`);
   }
   const r = parsed.result ?? {};
@@ -64,16 +120,13 @@ export async function listScratch() {
   }));
 }
 
-// ---------------------------------------------------------------------------
-// Pool state (pure where possible)
-// ---------------------------------------------------------------------------
-
 export async function readPool(config) {
   return fs.readJson(poolFile(config)).catch(() => ({ size: config.scratch?.poolSize ?? 0, members: [] }));
 }
 
 export async function writePool(config, pool) {
   const file = poolFile(config);
+  assertOwnFile(file);
   await fs.ensureDir(path.dirname(file));
   await fs.writeJson(file, pool, { spaces: 2 });
 }

@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import path from 'path';
 
-// Mock fs-extra
 vi.mock('fs-extra', () => {
   return {
     default: {
@@ -53,13 +52,12 @@ describe('MCP Parking', () => {
     });
 
     it('returns original payload if size is below threshold', async () => {
-      const payload = { msg: 'short' }; // JSON is ~16 bytes
+      const payload = { msg: 'short' };
       const result = await parkIfNeeded(payload, config);
       expect(result).toBe(payload);
     });
 
     it('parks payload, writes to file, and returns envelope if above threshold', async () => {
-      // Large object that exceeds 100 bytes
       const payload = {
         data: 'a'.repeat(200),
       };
@@ -74,7 +72,6 @@ describe('MCP Parking', () => {
       expect(result.ref).toMatch(/^parked:\/\/[a-f0-9-]{36}$/);
       expect(result.byteSize).toBeGreaterThan(100);
       expect(result.preview).toContain('a'.repeat(200));
-      // SEP-2549 cache metadata shape — config sets ttlSeconds: 60
       expect(result.ttlMs).toBe(60_000);
       expect(result.cacheScope).toBe('session');
       expect(result.expiresAt).toBeUndefined();
@@ -183,10 +180,10 @@ describe('MCP Parking', () => {
       const now = Date.now();
       fs.stat.mockImplementation(async (filePath) => {
         if (filePath.endsWith('expired.json')) {
-          return { mtimeMs: now - 120 * 1000 }; // 120 seconds old (TTL is 60 seconds)
+          return { mtimeMs: now - 120 * 1000 };
         }
         if (filePath.endsWith('fresh.json')) {
-          return { mtimeMs: now - 10 * 1000 }; // 10 seconds old
+          return { mtimeMs: now - 10 * 1000 };
         }
         return { mtimeMs: now };
       });
@@ -199,5 +196,92 @@ describe('MCP Parking', () => {
       expect(fs.remove).not.toHaveBeenCalledWith('/fake/project/.sfdt/cache/parked/fresh.json');
       expect(count).toBe(1);
     });
+  });
+});
+
+describe('parked payloads are 0600 and redacted (issue #21)', () => {
+  const config = { _configDir: '/project/.sfdt' };
+  const big = (s) => s.padEnd(200_000, ' ');
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    fs.ensureDir.mockResolvedValue(undefined);
+    fs.writeFile.mockResolvedValue(undefined);
+  });
+
+  it('writes with mode 0600', async () => {
+    await parkIfNeeded({ rows: big('x') }, config);
+    expect(fs.writeFile).toHaveBeenCalled();
+    const opts = fs.writeFile.mock.calls[0][2];
+    expect(opts).toMatchObject({ mode: 0o600 });
+  });
+
+  it('redacts a session id before it reaches disk', async () => {
+    const SECRET = '00Dxx00000abcdEAA!secretvalue';
+    await parkIfNeeded({ log: big(`token=${SECRET}`) }, config);
+    expect(fs.writeFile).toHaveBeenCalled();
+    expect(String(fs.writeFile.mock.calls[0][1])).not.toContain(SECRET);
+  });
+
+  it('leaves a small payload inline, unparked', async () => {
+    const small = { rows: [1, 2, 3] };
+    expect(await parkIfNeeded(small, config)).toBe(small);
+    expect(fs.writeFile).not.toHaveBeenCalled();
+  });
+});
+
+describe('redaction operates on the object, not its serialization (issue #23)', () => {
+  const config = { _configDir: '/project/.sfdt' };
+  const pad = (s) => s + ' '.repeat(80_000);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    fs.ensureDir.mockResolvedValue(undefined);
+    fs.writeFile.mockResolvedValue(undefined);
+  });
+
+  it('does not drop records between two PEM bookends', async () => {
+    const records = Array.from({ length: 8 }, (_, i) => ({
+      Id: `500${i}`,
+      Description:
+        i === 1 ? '-----BEGIN PRIVATE KEY-----'
+          : i === 6 ? '-----END PRIVATE KEY-----'
+            : pad(`row ${i}`),
+    }));
+    await parkIfNeeded({ records }, config);
+
+    const written = JSON.parse(String(fs.writeFile.mock.calls[0][1]));
+    expect(written.records).toHaveLength(8);
+    expect(written.records.map((r) => r.Id)).toEqual(records.map((r) => r.Id));
+  });
+
+  it('applies the SENSITIVE_KEYS backstop that only the object branch has', async () => {
+    await parkIfNeeded(
+      { password: 'Hunter2!', sessionId: 'abc', nested: { access_token: pad('plain') } },
+      config,
+    );
+
+    const written = String(fs.writeFile.mock.calls[0][1]);
+    expect(written).not.toContain('Hunter2!');
+    expect(written).toContain('[REDACTED]');
+    expect(JSON.parse(written).nested.access_token).toBe('[REDACTED]');
+  });
+
+  it('redacts a whole value below a sensitive key, which redacting the text would miss', async () => {
+    await parkIfNeeded({ password: ['Hunter2!'], rows: pad('x') }, config);
+    expect(String(fs.writeFile.mock.calls[0][1])).not.toContain('Hunter2!');
+  });
+
+  it('builds the preview from the redacted payload', async () => {
+    const SECRET = '00Dxx00000abcdEAA!secretvalue';
+    const rows = await parkIfNeeded([{ log: `token=${SECRET}` }, { log: pad('x') }], config);
+    expect(rows.preview).toContain('log');
+    expect(rows.preview).not.toContain('secretvalue');
+  });
+
+  it('still redacts a payload that arrives already serialized', async () => {
+    const SECRET = '00Dxx00000abcdEAA!secretvalue';
+    await parkIfNeeded(pad(`token=${SECRET}`), config);
+    expect(String(fs.writeFile.mock.calls[0][1])).not.toContain(SECRET);
   });
 });

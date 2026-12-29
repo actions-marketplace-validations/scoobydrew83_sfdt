@@ -3,6 +3,9 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
   workflow_dispatch: {}
+permissions:
+  contents: read
+  security-events: write
 jobs:
   validate:
     runs-on: ubuntu-latest
@@ -16,9 +19,17 @@ jobs:
       - name: Install Salesforce CLI
         run: npm install --global @salesforce/cli
       - name: Authenticate to golden-org
-        run: echo "$SFDX_AUTH_URL" | sf org login sfdx-url --sfdx-url-stdin --alias golden-org --set-default
+        run: echo "$SFDX_AUTH_URL" | SF_SKIP_NEW_VERSION_CHECK=true sf org login sfdx-url --sfdx-url-stdin --alias golden-org --set-default
         env:
           SFDX_AUTH_URL: ${{ secrets.SFDX_AUTH_URL }}
+      - name: Code quality scan
+        run: npx --yes @sfdt/cli@latest quality --output-file sfdt-quality.sarif
+        continue-on-error: true
+      - name: Upload code scanning results
+        if: always() && hashFiles('sfdt-quality.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: sfdt-quality.sarif
       - name: Smart delta validation
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}

@@ -1,55 +1,86 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Rollback to a previous release manifest
-# Redeploys a previously archived package.xml to a target org
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/../utils/shared.sh"
-source "${SCRIPT_DIR}/../lib/git-utils.sh"
 
-# Configuration
 MANIFEST_DIR="${SFDT_MANIFEST_DIR:-manifest/release}"
 TARGET_ORG="${SFDT_TARGET_ORG:-}"
 PROJECT_NAME="${SFDT_PROJECT_NAME:-sfdt}"
 NON_INTERACTIVE="${SFDT_NON_INTERACTIVE:-false}"
 DEPLOYED_DIR="${MANIFEST_DIR}/deployed"
 
-# Fall back to SFDT_DEFAULT_ORG when SFDT_TARGET_ORG was not set
 if [[ -z "$TARGET_ORG" ]]; then
     TARGET_ORG="${SFDT_DEFAULT_ORG:-}"
 fi
+SELECTED_OVERRIDE="${SFDT_ROLLBACK_MANIFEST:-}"
+CONFIRM_ORG="${SFDT_CONFIRM_ORG:-}"
 BACKUP_BEFORE_ROLLBACK="${SFDT_BACKUP_BEFORE_ROLLBACK:-true}"
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 BACKUP_DIR="${SFDT_LOG_DIR:-${SFDT_PROJECT_ROOT:-.}/logs}/rollback-backups"
 
-# jq is required for manifest parsing in shared.sh / rollback logic
 require_jq || exit 1
 
-print_header "Rollback Deployment: ${PROJECT_NAME}"
+print_header "Redeploy previous manifest: ${PROJECT_NAME}"
+print_warning "This redeploys a manifest. It does not restore earlier content and does not undo later deploys."
 if [[ -z "$TARGET_ORG" ]]; then
-    # already checked above, this if block was redundant for the guard
     :
 fi
 
-# ── Step 1: Validate manifest directory ──────────────────────────────────────
 if [[ ! -d "$DEPLOYED_DIR" ]]; then
     print_error "No deployed manifests found at: ${DEPLOYED_DIR}"
     print_info "Ensure previous releases have been archived to ${DEPLOYED_DIR}/"
     exit 1
 fi
 
-# ── Step 2: List last 5 deployed manifests (sorted by version) ───────────────
 print_step "Scanning deployed manifests..."
 
-# Match every *.xml under deployed/. Source-dir deploys archive snapshots as
-# source-dir-YYYYMMDD_HHMMSS.xml (see deployment-assistant.sh), and named
-# releases archive as package-<version>.xml. A narrower glob (e.g. package*.xml)
-# silently skips the source-dir snapshots and aborts rollback even though
-# valid manifests exist on disk.
-mapfile -t MANIFESTS < <(
-    find "$DEPLOYED_DIR" -maxdepth 2 -name "*.xml" -type f | sort -V | tail -5
+# GUARD(test: test/lib/rollback-redeploy.test.js::U030: equal deploy times, rl-<version>-package names: 1.9, 1.9.1 and 1.10 picks): other archived manifests would be missed, or a deletion list redeployed
+deploy_time() {
+    local file="$1" t=""
+    t=$(git log -1 --format=%ct -- "$file" 2>/dev/null || true)
+    if [[ -z "$t" ]]; then
+        t=$(stat -c %Y "$file" 2>/dev/null || stat -f %m "$file" 2>/dev/null || echo 0)
+    fi
+    echo "$t"
+}
+
+# GUARD(test: test/lib/rollback-redeploy.test.js::break ties by version, so 1.8, 1.9, 1.10 picks 1.9): in a shallow clone every manifest has the same time
+sort_by_time_then_version() {
+    local input ranked
+    input=$(cat)
+    [[ -z "$input" ]] && return 0
+    ranked=$(printf '%s\n' "$input" | cut -d ' ' -f 2- | LC_ALL=C sort -V | awk '{ print NR "\t" $0 }')
+    awk -F '\t' '
+        NR == FNR { rank[substr($0, length($1) + 2)] = $1; next }
+        { t = $0; sub(/ .*/, "", t); path = substr($0, length(t) + 2); printf "%s\t%s\t%s\n", t, rank[path], $0 }
+    ' <(printf '%s\n' "$ranked") <(printf '%s\n' "$input") \
+        | LC_ALL=C sort -t "$(printf '\t')" -k1,1n -k2,2n | cut -f 3-
+}
+
+MANIFESTS=()
+while IFS= read -r line; do
+    MANIFESTS+=("${line#* }")
+done < <(
+    while IFS= read -r f; do
+        printf '%s %s\n' "$(deploy_time "$f")" "$f"
+    done < <(find "$DEPLOYED_DIR" -maxdepth 2 -name "*.xml" ! -name "*-destructiveChanges.xml" -type f) \
+        | sort_by_time_then_version | tail -5
 )
+
+if [[ -n "$SELECTED_OVERRIDE" ]]; then
+    if [[ ! -f "$SELECTED_OVERRIDE" ]]; then
+        print_error "Manifest not found: ${SELECTED_OVERRIDE}"
+        exit 1
+    fi
+    case "$(basename "$SELECTED_OVERRIDE")" in
+        *destructiveChanges*.xml)
+            print_error "${SELECTED_OVERRIDE} is a destructiveChanges file, not a manifest. It is never redeployed as a package.xml."
+            exit 1
+            ;;
+    esac
+    MANIFESTS=("$SELECTED_OVERRIDE")
+fi
 
 if [[ ${#MANIFESTS[@]} -eq 0 ]]; then
     print_error "No deployed manifests (*.xml) found in ${DEPLOYED_DIR}/"
@@ -57,12 +88,14 @@ if [[ ${#MANIFESTS[@]} -eq 0 ]]; then
 fi
 
 echo ""
-print_info "Available manifests for rollback (last ${#MANIFESTS[@]}):"
+print_info "Manifests available to redeploy (last ${#MANIFESTS[@]}):"
 echo ""
 
-if [[ "$NON_INTERACTIVE" == "true" ]]; then
-    # Rollback means reverting to the PREVIOUS state, so prefer the second-most-recent
-    # manifest. Fall back to the only available one when nothing older exists.
+if [[ -n "$SELECTED_OVERRIDE" ]]; then
+    SELECTED_MANIFEST="$SELECTED_OVERRIDE"
+    print_info "Using the manifest named with --manifest: ${SELECTED_MANIFEST}"
+elif [[ "$NON_INTERACTIVE" == "true" ]]; then
+    # GUARD(test: test/lib/rollback-redeploy.test.js::U030: never offers a destructiveChanges file and orders by deploy time, not by): the manifest that was just deployed would be deployed again
     if [[ ${#MANIFESTS[@]} -ge 2 ]]; then
         SELECTED_MANIFEST="${MANIFESTS[-2]}"
         print_info "Non-interactive mode: auto-selected previous manifest: ${SELECTED_MANIFEST}"
@@ -71,7 +104,7 @@ if [[ "$NON_INTERACTIVE" == "true" ]]; then
         print_info "Non-interactive mode: only one manifest available, selecting: ${SELECTED_MANIFEST}"
     fi
 else
-    PS3=$'\nSelect manifest to rollback to (number): '
+    PS3=$'\nSelect manifest to redeploy (number): '
     select SELECTED_MANIFEST in "${MANIFESTS[@]}"; do
         if [[ -n "$SELECTED_MANIFEST" ]]; then
             break
@@ -82,7 +115,6 @@ fi
 
 print_info "Selected: ${SELECTED_MANIFEST}"
 
-# ── Step 3: Confirm target org ───────────────────────────────────────────────
 if [[ -z "$TARGET_ORG" ]]; then
     echo ""
     print_info "Available orgs:"
@@ -96,12 +128,10 @@ if [[ -z "$TARGET_ORG" ]]; then
     fi
 fi
 
-# ── Step 4: Show what will be deployed ───────────────────────────────────────
 echo ""
 print_step "Manifest contents (${SELECTED_MANIFEST}):"
 echo ""
 
-# Parse package.xml to show types and member counts
 if command -v xmllint &>/dev/null; then
     xmllint --xpath '//*[local-name()="types"]' "$SELECTED_MANIFEST" 2>/dev/null | \
         sed 's/<\/types>/\n/g' | while IFS= read -r type_block; do
@@ -112,7 +142,6 @@ if command -v xmllint &>/dev/null; then
             fi
         done
 else
-    # Fallback: simple grep-based parsing
     echo "  Types in manifest:"
     grep '<name>' "$SELECTED_MANIFEST" | sed 's/.*<name>\(.*\)<\/name>/    - \1/' | sort -u
     echo ""
@@ -120,49 +149,67 @@ else
     echo "  Total members: ${member_count}"
 fi
 
-# ── Step 5: Confirm before proceeding ────────────────────────────────────────
+source "${SCRIPT_DIR}/../lib/org-kind.sh"
+if sfdt_org_is_sandbox "$TARGET_ORG"; then
+    TEST_LEVEL="NoTestRun"
+else
+    TEST_LEVEL="RunLocalTests"
+    if [[ "$SFDT_ORG_KIND" == "unknown" ]]; then
+        # GUARD(test: test/lib/shell-script-guards.test.js::says on standard error that the org could not be asked): sfdt rollback shows standard output only when a run fails
+        print_warning "Could not tell whether \"${TARGET_ORG}\" is a sandbox (${SFDT_ORG_KIND_REASON}). Treating it as production." >&2
+    fi
+    if [[ "$NON_INTERACTIVE" == "true" && "$CONFIRM_ORG" != "$TARGET_ORG" ]]; then
+        if [[ "$SFDT_ORG_KIND" == "unknown" ]]; then
+            print_error "\"${TARGET_ORG}\" counts as a production org: only an org that says it is a sandbox or scratch org does not."
+        else
+            print_error "\"${TARGET_ORG}\" is a production org (it says it is not a sandbox)."
+        fi
+        print_error "A non-interactive redeploy to production needs --confirm-org ${TARGET_ORG} (the org alias, repeated)."
+        exit 1
+    fi
+fi
+
 echo ""
 print_warning "This will deploy ${SELECTED_MANIFEST} to org: ${TARGET_ORG}"
 if [[ "$NON_INTERACTIVE" == "true" ]]; then
-    print_info "Non-interactive mode: auto-confirming rollback."
+    print_info "Non-interactive mode: auto-confirming the redeploy."
 else
-    read -rp "Proceed with rollback? (y/N): " confirm
+    read -rp "Redeploy this manifest? (y/N): " confirm
     if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
-        print_info "Rollback cancelled."
+        print_info "Redeploy cancelled."
         exit 0
     fi
 fi
 
-# ── Step 5b: Backup current org state ────────────────────────────────────────
 if [[ "$BACKUP_BEFORE_ROLLBACK" == "true" ]]; then
-    print_step "Creating pre-rollback backup of current org state..."
+    print_step "Creating pre-redeploy backup of the manifest components in the org..."
     BACKUP_PATH="${BACKUP_DIR}/pre_rollback_${TIMESTAMP}"
     mkdir -p "$BACKUP_PATH"
     if sf project retrieve start \
         --manifest "$SELECTED_MANIFEST" \
         --target-org "$TARGET_ORG" \
         --output-dir "$BACKUP_PATH" 2>/dev/null; then
-        print_success "Pre-rollback backup saved to: ${BACKUP_PATH}"
+        print_success "Pre-redeploy backup saved to: ${BACKUP_PATH}"
     else
-        print_warning "Pre-rollback backup failed — continuing with rollback"
+        print_warning "Pre-redeploy backup failed — continuing with the redeploy"
     fi
 fi
 
-# ── Step 6: Execute deployment ───────────────────────────────────────────────
 echo ""
-print_step "Deploying manifest to ${TARGET_ORG}..."
+print_step "Redeploying manifest to ${TARGET_ORG}..."
 
 if sf project deploy start \
     --manifest "$SELECTED_MANIFEST" \
     --target-org "$TARGET_ORG" \
+    --test-level "$TEST_LEVEL" \
     --wait 30; then
     echo ""
-    print_success "Rollback deployment succeeded."
+    print_success "Redeploy of the previous manifest succeeded (earlier content was not restored)."
     print_info "Manifest: ${SELECTED_MANIFEST}"
     print_info "Target org: ${TARGET_ORG}"
 else
     echo ""
-    print_error "Rollback deployment failed."
+    print_error "Redeploy of the previous manifest failed."
     print_info "Check deployment errors above and retry if needed."
     exit 1
 fi

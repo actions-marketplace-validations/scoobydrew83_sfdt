@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
+import { expectedGaApiVersion } from '@sfdt/flow-core';
 import {
   _flowHealthCheckTestApi,
   createFlowHealthCheckFeature,
@@ -27,10 +28,6 @@ function spyModal() {
   return { modal, calls };
 }
 
-// The client now delegates every Salesforce call to the worker's sfApiFetch
-// route, so the test bus plays the worker: it returns the response *text* (never
-// a sid). recordsBus answers any query with the given records; failingBus
-// returns a proxy error.
 function recordsBus(records: unknown[]): MessageBus {
   return {
     sendMessage: (async () => ({
@@ -88,7 +85,6 @@ describe('extension/features/flow-health-check', () => {
 
   describe('buildReport', () => {
     it('produces a report with metrics, issue families, and raw JSON', () => {
-      // Use a minimal in-memory normalized flow shape.
       const normalized = {
         meta: {
           flowVersionId: null,
@@ -178,7 +174,8 @@ describe('extension/features/flow-health-check', () => {
         Metadata: {
           label: 'Demo Flow',
           description: 'A demo flow.',
-          apiVersion: 60,
+          // GUARD(test: extension/test/flow-health-check.test.ts::runs the full pipeline end-to-end and renders a report): the outdated version rule would add a finding
+          apiVersion: expectedGaApiVersion(new Date()),
           processType: 'Flow',
           start: { recordTriggerType: 'CreateAndUpdate', object: 'Account', filters: [{}] },
           assignments: [{ name: 'A', label: 'Set Owner', description: 'documented' }],
@@ -207,6 +204,27 @@ describe('extension/features/flow-health-check', () => {
       expect(report.meta.flowLabel).toBe('Demo Flow');
       expect(report.summary.overallScore).toBe(100);
       expect(report.issueFamilies).toHaveLength(0);
+    });
+
+    it("U095: measures the flow's API version against the org's, not a fixed 65", async () => {
+      const flow = {
+        Id: '301abc',
+        MasterLabel: 'Lagging Flow',
+        Status: 'Active',
+        Metadata: { label: 'Lagging Flow', description: 'A flow.', apiVersion: 64, processType: 'Flow' },
+      };
+      const { modal, calls } = spyModal();
+      const api = new SalesforceApiClient({
+        win: fakeWin(FLOW_BUILDER_URL),
+        messageBus: recordsBus([flow]),
+        apiVersion: 'v70.0',
+      });
+      const feature = createFlowHealthCheckFeature({ win: fakeWin(FLOW_BUILDER_URL), modal, api });
+      await feature.onActivate?.();
+
+      const report = calls.find((c) => c.kind === 'report')!.payload as HealthReport;
+      const text = JSON.stringify(report.issueFamilies);
+      expect(text).toContain('configured target of 70');
     });
 
     it('produces a low score on a flow with DML inside a loop', async () => {
@@ -240,7 +258,6 @@ describe('extension/features/flow-health-check', () => {
       });
       await feature.onActivate?.();
       const report = (calls.find((c) => c.kind === 'report')!.payload) as HealthReport;
-      // High severity finding present.
       expect(report.summary.severityCounts.high).toBeGreaterThanOrEqual(1);
       expect(report.summary.overallScore).toBeLessThan(100);
     });

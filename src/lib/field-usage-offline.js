@@ -1,4 +1,5 @@
 import path from 'path';
+import { assertApiName } from './safe-path.js';
 import fs from 'fs-extra';
 import { glob } from 'glob';
 import {
@@ -45,6 +46,8 @@ function packageBases(config) {
 export async function fieldsForObject(config, object) {
   const fields = [];
   for (const base of packageBases(config)) {
+    // GUARD(test: test/lib/field-usage-offline.test.js::refuses a traversing object name —): a path in the name reads folders outside the project
+    assertApiName(object, 'object');
     const dir = path.join(base, 'objects', object, 'fields');
     const files = await glob('*.field-meta.xml', { cwd: dir, absolute: true }).catch(() => []);
     for (const file of files) {
@@ -116,8 +119,7 @@ export async function runOfflineFieldUsage(config, object) {
     const text = await fs.readFile(file.abs, 'utf8').catch(() => null);
     if (text === null) continue;
     for (const { name, re } of patterns) {
-      // A field's own definition names it in `<fullName>`; counting that would
-      // make every field reference itself.
+      // GUARD(test: test/lib/field-usage-offline.test.js::does not let a field reference itself through its own definition file): a field definition names itself
       if (isSelfDefinition(file.rel, name)) continue;
       if (re.test(text)) {
         hits.push({ field: name, path: file.rel, type: file.type, kind: file.kind });

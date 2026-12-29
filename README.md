@@ -4,11 +4,12 @@
 
 # SFDT — Salesforce DevTools
 
-**Deploy, test, and ship Salesforce changes with confidence.**
+**Org health and tech debt for Salesforce — see the org you actually have, then change it safely.**
 
-`@sfdt/cli` is the command-line core of the SFDT suite — a production-grade CLI for Salesforce DX
-deployment, testing, quality analysis, and release management. Pairs with the SFDT Chrome
-extension and the [VS Code extension](https://marketplace.visualstudio.com/items?itemName=sfdt.sfdt-devtools).
+`@sfdt/cli` is the command-line core of the SFDT suite. It diagnoses org health and technical
+debt (audit, monitoring, drift, dependencies, permissions, coverage), groups that evidence
+under the AI-Readiness Index, and ships changes with preflight, testing and redeploy of a previous
+manifest. Pairs with the SFDT Chrome extension and the [VS Code extension](https://marketplace.visualstudio.com/items?itemName=sfdt.sfdt-devtools).
 
 📖 **[Read the docs at sfdt.dev →](https://sfdt.dev/)**  ·  [npm](https://www.npmjs.com/package/@sfdt/cli)  ·  [Usage guide](docs/USAGE.md)
 
@@ -25,12 +26,14 @@ extension and the [VS Code extension](https://marketplace.visualstudio.com/items
 
 ## Features
 
+- **Org health & tech-debt diagnosis** — `sfdt audit` (18 checks: access sprawl, MFA, SOAP `login()` and OAuth flows that Salesforce retires, unused and unreferenced Apex, inactive automation, deprecated API versions, connected apps and External Client Apps, missing field descriptions, setup audit-trail anomalies) and a retirement radar (`sfdt audit retirements`: dated Salesforce retirements with exposure and days left per org and for the repository's CI config) and an API caller inventory (`sfdt audit callermap`: clients per API type and version, with the ones a retirement affects) with a daily archive of the logs it needs (`sfdt audit archive`), `sfdt monitor` (limits, errors, Security Health Check, deploy history, legacy API use), plus `dependencies`, `permissions`, `packages`, `field` and `coverage`
+- **AI-Readiness Index evidence pack** — `sfdt audit --index` groups every check under the eight Index dimensions (automation sprawl, dependency risk, documentation, permissions, dead metadata, data quality, change safety, AI-groundability) and writes a Markdown pack for an assessment. The same grouping appears in the Chrome extension's Org Health panel. It is evidence for a person scoring the org, not a score.
 - Interactive deployment workflows with preflight validation, tagging, and PR creation
 - Automated release manifest generation from git diffs
 - Parallel Apex test execution with configurable coverage enforcement
-- Code and test quality analysis with AI-powered fix plans
+- Code quality analysis with AI-powered fix plans
 - Pre-release validation checklist (`sfdt preflight`)
-- Deployment rollback with pre-rollback org state backup
+- Redeploy previous manifest (`sfdt rollback`) with a pre-redeploy backup of the org's copy of the components
 - Post-deploy smoke testing
 - Org metadata drift detection
 - **Multi-package project support** — scope manifests and deploys to individual `packageDirectories` with `--package` and `--name`; deploy source folders directly with `--source-dir`
@@ -41,10 +44,10 @@ extension and the [VS Code extension](https://marketplace.visualstudio.com/items
 - **Org metadata comparison** — diff two orgs or local source vs org with optional package.xml export (`sfdt compare`)
 - **Local web dashboard** for test results, preflight, drift monitoring, and org comparison (`sfdt ui`)
 - **Smart delta deployments** — minimal git-delta package with overwrite protection, automatic test-level selection, optional AI / coding-agent auto-fix (`sfdt deploy --smart`)
-- **Native org health & operations suite** — diagnose (`sfdt audit`), monitor/backup (`sfdt monitor`), dependency analysis (`sfdt dependencies`), and Apex coverage gating (`sfdt coverage`)
-- **CI/CD pipeline templates** for GitHub, GitLab, Azure, and Bitbucket (`sfdt ci init` — monitor, PR validation, approval-gated release, scratch-org CI), plus a published **GitHub Action** (`uses: scoobydrew83/sfdt@v0`); PR decoration (`sfdt pr comment`) and cross-org retrofit (`sfdt retrofit`)
+- **Scheduled org monitoring & backup** — `sfdt monitor --backup`, notification digests, and CI monitor templates
+- **CI/CD pipeline templates** for GitHub, GitLab, Azure, and Bitbucket (`sfdt ci init` — monitor, PR validation, approval-gated release, scratch-org CI, daily evidence archive; `sfdt ci doctor` checks that the stored CI secret still signs in; `sfdt ci describe --json` gives agents the pipeline rules), plus a published **GitHub Action** (`uses: scoobydrew83/sfdt@v0`); PR decoration (`sfdt pr comment`) and cross-org retrofit (`sfdt retrofit`)
 - **Multi-channel notifications** — Slack, MS Teams, Google Chat, email, webhook, and Grafana Loki, with optional AI executive-summary digests (`sfdt notify`)
-- **Plugin architecture** — extend sfdt with `sfdt-plugin-*` npm packages or local `.sfdt/plugins/` scripts, plus a **Salesforce CLI plugin** exposing every command as `sf sfdt <command>` (`sf plugins install @sfdt/plugin`)
+- **Salesforce CLI plugin** exposing every command as `sf sfdt <command>` (`sf plugins install @sfdt/plugin`)
 - Works with **any** Salesforce DX project — no project-specific values hardcoded
 
 For in-depth command walkthroughs and workflow examples, see [docs/USAGE.md](docs/USAGE.md).
@@ -58,11 +61,27 @@ For in-depth command walkthroughs and workflow examples, see [docs/USAGE.md](doc
 | **`@sfdt/cli`** (`/src`, `/bin`, `/scripts`) | The npm CLI documented below. | Published to npm |
 | **`@sfdt/extension`** (`/extension`) | Chrome extension for Salesforce Flow Builder + Setup productivity. Talks to the CLI via the local bridge for deploy / rollback / quality / AI features. See [extension/README.md](extension/README.md) and [extension/PRIVACY.md](extension/PRIVACY.md). | Published to the Chrome Web Store |
 | **`sfdt-devtools`** (`/vscode`) | VS Code extension — a CLI-backed command center (Org Health sidebar, command palette, CodeLens, diagnostics, embedded dashboard); it drives the `sfdt` binary and reimplements no logic. See [vscode/README.md](vscode/README.md). | [Published to the VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=sfdt.sfdt-devtools) |
-| **`@sfdt/host`** (`/host`) | Native messaging host used as the extension's fallback transport when `sfdt ui` isn't running. Installed with `sfdt extension install-host`. | Bundled with CLI |
+| **`@sfdt/host`** (`/host`) | Deprecated Chrome native messaging host. The extension connects through `sfdt ui`; `sfdt extension uninstall-host` removes a host you installed. | Bundled with CLI until its removal in a future release |
 | **`@sfdt/flow-core`** (`/packages/flow-core`) | Shared TypeScript library — Flow normalization, rules engine, scoring, and the versioned bridge contract. Consumed by both CLI and extension. | Published to npm (publishes alongside the CLI) |
 | **`@sfdt/plugin`** (`/packages/plugin`) | Salesforce CLI plugin — a thin oclif wrapper exposing every command as `sf sfdt <command>`. Forwards argv to the bundled `sfdt` binary; reimplements no logic. | Published to npm (publishes alongside the CLI) |
 
 The CLI's `sfdt ui` command starts a local web dashboard (`/gui`) that exposes the same bridge endpoints the extension uses.
+
+`/agent-plugin` is the Claude Code and Codex plugin: the `skills/` in this repository, the `sfdt mcp start`
+server entry, and a hook that asks before a call it takes for `sfdt deploy`, `sfdt rollback` or `sfdt release`: a command
+in the agent's `Bash` tool, or a call to one of the matching MCP tools (Claude Code's PowerShell tool on Windows is not
+covered). Calls such as `sfdt deploy --dry-run` and `sfdt deploy --help` pass. The hook is a
+best-effort prompt, a guard against accidents, not a security boundary: it looks for the words sfdt and `deploy`,
+`rollback` or `release` in the command and in the scripts and `package.json` files it can find from it, and does
+not read a command the way a shell does. So a command can reach one of the three without a prompt (for example a
+script in a directory the command does not name, or text put together when the command runs), and some commands
+that would deploy nothing are asked about. [docs/MCP.md](docs/MCP.md#as-a-claude-code-or-codex-plugin) describes
+it with examples; the exact rules are in the comments of `agent-plugin/hooks/sfdt-confirm.mjs` and in
+`test/agent-plugin.test.js`. The repository-level marketplace files (`.claude-plugin/marketplace.json`,
+`.agents/plugins/marketplace.json`) list it. It is not published to any plugin directory; see
+[docs/MCP.md](docs/MCP.md#as-a-claude-code-or-codex-plugin).
+The Codex side (its marketplace file, `${PLUGIN_ROOT}`, the hook's `deny` output and the `Bash` matcher)
+has not been tested in Codex; it follows Codex's documentation.
 
 ## Quick Start
 
@@ -84,7 +103,8 @@ brew tap scoobydrew83/sfdt
 brew install sfdt
 # (Third-party tap: it won't show in brew's website search, which only lists homebrew-core.)
 
-# Docker (official multi-arch image)
+# Docker (official multi-arch image; carries the Salesforce CLI plus the Java
+# and Python runtimes Code Analyzer needs, rebuilt weekly for each CLI release)
 docker run --rm -v "$PWD:/project" ghcr.io/scoobydrew83/sfdt:latest --help
 
 # Salesforce CLI plugin — run every command as `sf sfdt <command>`
@@ -122,7 +142,7 @@ command registry so it can never drift — lives at
 By area:
 
 - **Deploy & release** — smart git-delta deploys with overwrite protection and automatic
-  test-level selection, preflight validation, rollback with pre-rollback backup, smoke tests,
+  test-level selection, preflight validation, redeploy previous manifest with a pre-redeploy backup, smoke tests,
   release manifests + AI release notes, CI pipeline generation for four providers, and
   PR decoration.
 - **Metadata & source** — incremental pull with a SQLite delta cache, drift detection,
@@ -138,8 +158,7 @@ By area:
 - **Org health** — `audit` and `monitor` check suites with multi-channel notifications,
   metadata backup, run history trending, and generated org documentation with ER diagrams.
 - **Platform** — the local web dashboard (`sfdt ui`), MCP server for agents, Chrome-extension
-  bridge + native messaging host management, feature kill-switch, environment doctor, shell
-  completion, and a plugin scaffold.
+  bridge, feature kill-switch, environment doctor, and shell completion.
 
 ## Configuration
 
@@ -179,8 +198,7 @@ Running `sfdt init` creates a `.sfdt/` directory in your project root:
     "apiKeyEnv": "",
     "headers": {},
     "timeoutMs": 300000
-  },
-  "plugins": []
+  }
 }
 ```
 
@@ -206,7 +224,7 @@ Claude's interactive mode lets AI commands read your repository files directly w
 
 ### Gemini
 
-Requires the Gemini CLI:
+Requires the Gemini CLI, version 0.40.0 or later:
 
 ```bash
 npm install -g @google/gemini-cli
@@ -292,53 +310,6 @@ npm run build:gui
 
 The pre-built `gui/dist/` is included in the published npm package so end users don't need to build it.
 
-## Plugin Architecture
-
-Extend sfdt with custom subcommands by creating a plugin.
-
-### npm package plugin
-
-Create a package named `sfdt-plugin-<name>` and publish it to npm:
-
-```javascript
-// sfdt-plugin-my-thing/index.js
-export function register(program) {
-  program
-    .command('my-thing')
-    .description('My custom command')
-    .action(async () => {
-      console.log('Hello from my-thing!');
-    });
-}
-```
-
-Install it in your Salesforce project:
-
-```bash
-npm install --save-dev sfdt-plugin-my-thing
-```
-
-sfdt auto-discovers all `sfdt-plugin-*` packages in your project's `node_modules/` on startup — no config required.
-
-### Local plugin
-
-Drop a `.js` file in `.sfdt/plugins/`:
-
-```javascript
-// .sfdt/plugins/custom-deploy.js
-export function register(program) {
-  program.command('custom-deploy').action(async () => { ... });
-}
-```
-
-### Explicit plugin list
-
-List plugin package names in `config.plugins` to load them in a specific order:
-
-```json
-{ "plugins": ["sfdt-plugin-my-thing", "@myorg/sfdt-plugin-audit"] }
-```
-
 ## GitHub Action
 
 The repository doubles as a composite GitHub Action: run any sfdt command as a
@@ -364,7 +335,8 @@ never be interpreted as shell syntax. The legacy `command` string input still
 works for shell-neutral strings but is deprecated; strings needing quoting or
 expansion additionally require `allow-shell-command: 'true'` (trusted input only).
 
-JWT bearer flow instead of an auth URL:
+JWT bearer flow instead of an auth URL (recommended for CI: an auth URL stores a refresh token,
+which can stop working once Refresh Token Rotation rotates it):
 
 ```yaml
     auth-method: jwt
@@ -438,7 +410,7 @@ Pull groups let you define named sets of metadata types in `.sfdt/pull-config.js
 }
 ```
 
-Use `sfdt pull` to retrieve all configured metadata types from the default org.
+Use `sfdt pull` to retrieve all configured metadata types from `defaultOrg` of `.sfdt/config.json`. The retrieve names that org explicitly, so it does not depend on the Salesforce CLI's own default org.
 
 ### Pull Cache
 
@@ -464,7 +436,8 @@ Cache behavior is controlled via `pullCache` in `.sfdt/config.json`:
 
 ## Requirements
 
-- **Node.js** >= 22.15.0 (uses the built-in `node:sqlite` module, unflagged in Node 22.15)
+- **Node.js** >= 22.19.0 (a dependency of the Salesforce deploy library sfdt uses to map metadata
+  types requires 22.19; sfdt also uses the built-in `node:sqlite` module, unflagged since Node 22.15)
 - **Salesforce CLI** (`sf`) installed and authenticated to target orgs
 - **bash** 4.0+ (macOS users: `brew install bash`)
 - **jq** 1.6+ (required by several shell scripts)
@@ -525,6 +498,24 @@ Please ensure all tests pass and linting is clean before submitting.
 ## Security
 
 To report a vulnerability, use [GitHub's private security advisory feature](https://github.com/scoobydrew83/sfdt/security/advisories/new) rather than opening a public issue. See [SECURITY.md](SECURITY.md) for the full policy.
+
+## Acknowledgements
+
+Parts of SFDT's Flow tooling are derived from [SF Flow Utility Toolkit](https://github.com/ThisIsMarkJones/SF-Flow-Utility-Toolkit) by Mark Jones (MIT). The derived areas are the Flow Health rules, the flow metadata normalizer, the health scorer, the API name prefixes, the scheduled flow calculator, the metadata cleaner and the default AI prompts, in `@sfdt/flow-core` and the browser extension. The copyright and permission notice, with the full list of derived files, is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Metadata types and member names are resolved with Salesforce's [source-deploy-retrieve](https://github.com/forcedotcom/source-deploy-retrieve) library (Apache-2.0), a dependency of the CLI. One function, the rule that names a component in a manifest (`src/lib/metadata-registry.js`), is adapted from it; its notice is in the same file.
+
+The web dashboard bundles third-party npm packages. `npm run build:gui` writes their licenses to `gui/dist/THIRD_PARTY_LICENSES.md`, which ships in the npm package.
+
+### Related open-source projects
+
+SFDT copies no code from the projects below. They cover overlapping ground, and several are worth running alongside it:
+
+- [Org Check](https://github.com/SalesforceLabs/OrgCheck) (Salesforce Labs): an in-org technical-debt and org-health analyzer. It is the free benchmark for what `sfdt audit` and the AI-Readiness Index evidence pack cover.
+- [Lightning Flow Scanner](https://github.com/Lightning-Flow-Scanner): Flow best-practice rules. `@sfdt/flow-core` checks overlapping concepts (DML/SOQL in loops, missing fault paths, hardcoded IDs), but its rule set and scorer come from SF Flow Utility Toolkit, credited above.
+- [sfdx-git-delta](https://github.com/scolladon/sfdx-git-delta): git-diff → `package.xml` / `destructiveChanges.xml`, the same job as `sfdt manifest` and `sfdt deploy --smart`. SFDT's delta engine is an independent implementation on top of Salesforce's own metadata registry.
+- [Salesforce Inspector Reloaded](https://github.com/tprouvot/Salesforce-Inspector-reloaded): the browser power tool the SFDT Chrome extension is designed to sit beside, not replace.
+- [Salesforce Lightning Design System](https://github.com/salesforce-ux/design-system): the SFDT extension's colour palette takes SLDS values (`extension/lib/tokens.ts`). Values only, no SLDS code or assets.
 
 ## License
 

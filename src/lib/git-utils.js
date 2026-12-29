@@ -1,11 +1,10 @@
-import { execa } from 'execa';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { execa } from './exec.js';
 
-// Refs that start with '-' would be parsed by git as option flags rather
-// than refs; the rest of the class covers branch names, tags, SHAs, and
-// rev syntax (~, ^, @{...}, refs/heads/...). The leading `(?!.*\.\.)` rejects
-// any `..` sequence: git ref names never legitimately contain it, and barring
-// it keeps a validated ref safe to reuse in a file-path context downstream
-// (defense-in-depth — callers pass single refs, never range expressions).
+// GUARD(test: test/lib/git-utils.test.js::rejects refs containing ".."): a leading dash is a git option, and .. a range
+const GIT_LIST_BUFFER = 512 * 1024 * 1024;
+
 export const SAFE_GIT_REF_PATTERN = /^(?!.*\.\.)[A-Za-z0-9._/~^@:{}][A-Za-z0-9._/~^@:{}-]*$/;
 
 export function isSafeGitRef(ref) {
@@ -23,7 +22,6 @@ export function isSafeGitRef(ref) {
  * @returns {Promise<string>} merge-base SHA, or `base` unchanged
  */
 export async function resolveBaseRef(base, head, cwd) {
-  // If the caller passed a specific commit SHA we trust it as-is.
   if (/^[0-9a-f]{7,40}$/i.test(base)) return base;
 
   const mergeBase = await execa('git', ['merge-base', base, head], { cwd, reject: false });
@@ -34,19 +32,219 @@ export async function resolveBaseRef(base, head, cwd) {
 }
 
 /**
- * Run `git diff --name-status <base> <head> -- <paths...>`.
+ * Run `git diff --name-status -z --relative <base> <head> -- <paths...>`.
  * Does not throw on non-zero exit; callers inspect exitCode/stderr.
+ *
+ * `-z` matters: without it git wraps every path that holds a non-ASCII
+ * character, a double quote, a backslash or a control character in quotes and
+ * escapes it, and such a string is not the path any more. The output is
+ * NUL-separated fields (`M\0path\0`, `R100\0old\0new\0`); read it with
+ * parseNameStatus (src/lib/metadata-mapper.js), never by splitting lines.
+ *
+ * `--relative` makes the paths relative to `cwd`, like the ones
+ * listFilesAtRef returns, also when the project sits in a subdirectory of the
+ * repository.
  *
  * @param {string} base
  * @param {string} head
- * @param {string[]} paths - Path prefixes to scope the diff
- * @param {string} cwd - Repository root
+ * @param {string[]} paths - Path prefixes to scope the diff, relative to `cwd`
+ * @param {string} cwd - Project root (inside the repository)
  * @returns {Promise<import('execa').Result>}
  */
 export async function diffNameStatus(base, head, paths, cwd) {
   return execa(
     'git',
-    ['diff', '--name-status', base, head, '--', ...paths],
-    { cwd, reject: false },
+    ['diff', '--name-status', '-z', '--relative', base, head, '--', ...paths],
+    { cwd, reject: false, stripFinalNewline: false, maxBuffer: GIT_LIST_BUFFER },
   );
+}
+
+/**
+ * The newest release tag (`v*`), by version order rather than by date.
+ * @returns {Promise<string>} The tag, or '' when there is none
+ */
+export async function getLatestReleaseTag(cwd) {
+  const result = await execa('git', ['tag', '--list', 'v*', '--sort=-version:refname'], {
+    cwd,
+    reject: false,
+  });
+  if (result.exitCode !== 0) return '';
+  return (result.stdout || '').split('\n').map((l) => l.trim()).filter(Boolean)[0] ?? '';
+}
+
+/** True when a tag with exactly this name exists. */
+export async function tagExists(tag, cwd) {
+  const result = await execa('git', ['tag', '--list'], { cwd, reject: false });
+  if (result.exitCode !== 0) return false;
+  return (result.stdout || '').split('\n').some((l) => l.trim() === tag);
+}
+
+/** True when tracked files have no staged or unstaged change against HEAD. */
+export async function isGitClean(cwd) {
+  const result = await execa('git', ['diff-index', '--quiet', 'HEAD', '--'], { cwd, reject: false });
+  return result.exitCode === 0;
+}
+
+/** True when `cwd` is inside a git repository. */
+export async function isGitRepo(cwd) {
+  const result = await execa('git', ['rev-parse', '--git-dir'], { cwd, reject: false });
+  return result.exitCode === 0;
+}
+
+/**
+ * The commit where the current branch left `baseBranch`.
+ * @returns {Promise<string>} The SHA, or '' when git cannot name one
+ */
+export async function getBranchDivergencePoint(baseBranch = 'main', cwd) {
+  if (!isSafeGitRef(baseBranch)) return '';
+  const result = await execa('git', ['merge-base', baseBranch, 'HEAD'], { cwd, reject: false });
+  return result.exitCode === 0 ? (result.stdout || '').trim() : '';
+}
+
+/** The current branch name (`HEAD` when detached). */
+export async function getCurrentBranch(cwd) {
+  const result = await execa('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, reject: false });
+  return result.exitCode === 0 ? (result.stdout || '').trim() : '';
+}
+
+/**
+ * The commit id a ref names, as git itself resolves it
+ * (`git rev-parse --verify <ref>^{commit}`). An annotated tag is followed to
+ * its commit; a blob, a tree or a range names no commit.
+ *
+ * For a ref whose name isSafeGitRef does not accept, such as the tag
+ * `v1.0.0+build.1`: the id is safe to pass on where the name is not. The name
+ * reaches git as one argument of an argument array, never through a shell,
+ * and a value git would read as an option is not handed over at all.
+ *
+ * @param {string} ref
+ * @param {string} cwd - Inside the repository
+ * @returns {Promise<string|null>} null when git names no commit for it
+ */
+export async function resolveCommitId(ref, cwd) {
+  if (typeof ref !== 'string' || ref === '' || ref.startsWith('-') || /[\x00-\x1f\x7f]/.test(ref)) return null;
+  const result = await execa('git', ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], {
+    cwd,
+    reject: false,
+  });
+  const id = result.exitCode === 0 ? (result.stdout || '').trim() : '';
+  return /^[0-9a-f]{40,64}$/.test(id) ? id : null;
+}
+
+// GUARD(test: test/lib/git-utils.test.js::lists a path that looks like pathspec magic as the path it is): git would read `:/x` as x in the repository root
+const LITERAL_PATHS = { GIT_LITERAL_PATHSPECS: '1' };
+
+/**
+ * Every file under `paths` at a ref, relative to `cwd`. Read NUL-separated
+ * (`-z`), so a name is never quoted or escaped whatever characters it holds.
+ *
+ * @param {string} ref
+ * @param {string[]} paths - Directory prefixes, relative to `cwd`
+ * @param {string} cwd - Project root (inside the repository)
+ * @returns {Promise<string[]|null>} null when git cannot list the ref
+ */
+export async function listFilesAtRef(ref, paths, cwd) {
+  if (!isSafeGitRef(ref)) return null;
+  const result = await execa(
+    'git',
+    ['ls-tree', '-r', '--name-only', '-z', ref, '--', ...paths],
+    { cwd, env: LITERAL_PATHS, reject: false, stripFinalNewline: false, maxBuffer: GIT_LIST_BUFFER },
+  );
+  if (result.exitCode !== 0) return null;
+  return [...new Set((result.stdout || '').split('\0').filter(Boolean))];
+}
+
+/**
+ * The symlinks and submodules at a ref. Git lists each as one entry and never
+ * the files behind it. `commit` is the one a submodule is at, null for a symlink.
+ * @returns {Promise<Array<{ path: string, commit: string|null }>|null>} null when git cannot list them
+ */
+export async function listLinksAtRef(ref, paths, cwd, env = {}) {
+  if (!isSafeGitRef(ref)) return null;
+  const result = await execa(
+    'git',
+    ['ls-tree', '-r', '-z', ref, '--', ...paths],
+    { cwd, env: { ...env, ...LITERAL_PATHS }, reject: false, stripFinalNewline: false, maxBuffer: GIT_LIST_BUFFER },
+  );
+  if (result.exitCode !== 0) return null;
+  return (result.stdout || '')
+    .split('\0')
+    .filter((entry) => /^(120000|160000) /.test(entry))
+    .map((entry) => ({
+      path: entry.slice(entry.indexOf('\t') + 1),
+      commit: entry.startsWith('160000') ? entry.slice(0, entry.indexOf('\t')).split(' ')[2] : null,
+    }));
+}
+
+const NO_PLANTED_REPOSITORY = ['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false'];
+
+/** Whether git, asked from the project directory, ignores the file at an absolute path. */
+export async function isIgnoredByGit(file, cwd) {
+  // GUARD(test: test/lib/metadata-delta.test.js::starts git only in the project): started in a committed folder, git may take it for a repository and run a command its config names
+  const result = await execa('git', [...NO_PLANTED_REPOSITORY, 'check-ignore', '-q', '--', file], { cwd, env: NO_OUTER_REPOSITORY, reject: false });
+  return result.exitCode === 0;
+}
+
+/** What git sets for a hook, and what would point a command in a submodule at the repository around it. */
+const NO_OUTER_REPOSITORY = {
+  GIT_DIR: undefined,
+  GIT_WORK_TREE: undefined,
+  GIT_COMMON_DIR: undefined,
+  GIT_INDEX_FILE: undefined,
+  GIT_PREFIX: undefined,
+  GIT_OBJECT_DIRECTORY: undefined,
+  GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+};
+
+/**
+ * The symlinks and submodules of the whole repository at a ref, also those
+ * beside or above `cwd`, and those inside a submodule. `current` says that a
+ * submodule is checked out at the commit the ref has, so its files are the ones
+ * that belong to it.
+ * @returns {Promise<Array<{ path: string, submodule: boolean, current: boolean }>|null>}
+ *   absolute paths; null when git cannot list them
+ */
+export async function listRepositoryLinks(ref, cwd) {
+  const top = await execa('git', ['rev-parse', '--show-toplevel'], { cwd, reject: false });
+  if (top.exitCode !== 0) return null;
+  const root = (top.stdout || '').trim();
+  const links = await listLinksAtRef(ref, ['.'], root);
+  return links && describeLinks(root, links);
+}
+
+async function describeLinks(root, links) {
+  const described = [];
+  for (const { path: link, commit } of links) {
+    const at = path.join(root, link);
+    const inside = commit && (await isCheckedOutAt(at, commit)) ? await listLinksAtRef('HEAD', ['.'], at, NO_OUTER_REPOSITORY) : null;
+    described.push({ path: at, submodule: commit !== null, current: inside !== null });
+    if (inside) for (const nested of await describeLinks(at, inside)) described.push(nested);
+  }
+  return described;
+}
+
+async function isCheckedOutAt(folder, commit) {
+  // GUARD(test: test/lib/metadata-delta.test.js::starts git only in the project): no commit can hold a .git, so a folder with one is no folder a commit planted
+  if (!(await fs.lstat(path.join(folder, '.git')).catch(() => null))) return false;
+  // GUARD(test: test/lib/metadata-delta.test.js::holds back every deletion, and does not hang, when a submodule has an empty .git folder): there git answers for the repository around the folder, with a prefix
+  const result = await execa('git', [...NO_PLANTED_REPOSITORY, 'rev-parse', '--show-prefix', 'HEAD'], { cwd: folder, env: NO_OUTER_REPOSITORY, reject: false });
+  const [prefix, head] = (result.stdout || '').split('\n');
+  return result.exitCode === 0 && prefix === '' && head === commit;
+}
+
+/**
+ * The text of one file at a ref.
+ * @param {string} filePath - Relative to `cwd`, as diffNameStatus and
+ *   listFilesAtRef print it
+ * @returns {Promise<string|null>} null when the file does not exist at the ref
+ */
+export async function showFileAtRef(ref, filePath, cwd) {
+  if (!isSafeGitRef(ref)) return null;
+  // GUARD(test: test/lib/git-utils.test.js::reads the path from the project directory, not from the repository root): git reads a plain path from the repository root, not the project folder
+  const result = await execa('git', ['show', `${ref}:./${filePath}`], {
+    cwd,
+    reject: false,
+    stripFinalNewline: false,
+  });
+  return result.exitCode === 0 ? result.stdout : null;
 }

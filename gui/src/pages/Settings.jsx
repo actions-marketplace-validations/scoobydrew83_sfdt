@@ -41,30 +41,14 @@ const SECTIONS = [
       { key: 'ai.model',    label: 'Model',    type: 'text' },
     ],
   },
-  {
-    title: 'Plugins',
-    fields: [
-      { key: 'pluginOptions.autoDiscover', label: 'Auto-discover Plugins', type: 'boolean' },
-    ],
-  },
-  {
-    title: 'DevOps Center MCP',
-    fields: [
-      { key: 'mcp.enabled',             label: 'Enable MCP Integration',  type: 'boolean' },
-      { key: 'mcp.salesforce.command',  label: 'MCP Command',             type: 'text' },
-    ],
-  },
 ];
 
 function getNestedValue(obj, key) {
   return key.split('.').reduce((o, k) => o?.[k], obj);
 }
 
-// Mirror of the server's BLOCKED_CONFIG_KEY_PREFIXES (gui-server). These keys
-// are rejected by PATCH /api/config (org hijack / disabling safety checks /
-// code execution), so we render them read-only with a reason instead of letting
-// a save fail with an opaque error.
-const PROTECTED_PREFIXES = ['defaultOrg', 'plugins', 'mcp.salesforce.command', 'mcp.salesforce.args'];
+// GUARD(test: gui/src/pages/Settings.test.jsx::the default org is read-only, because the server refuses to change it): the server refuses this key, so a save would only fail
+const PROTECTED_PREFIXES = ['defaultOrg'];
 
 function isProtectedKey(dotKey) {
   return PROTECTED_PREFIXES.some((p) => dotKey === p || dotKey.startsWith(`${p}.`));
@@ -75,7 +59,6 @@ function protectedReason(dotKey) {
   return 'Protected — edit in .sfdt/config.json.';
 }
 
-// Preflight flags are editable but gate deploy safety, so warn (don't lock).
 function cautionReason(dotKey) {
   if (dotKey.startsWith('deployment.preflight')) return 'Safety check — disabling this reduces deploy safety.';
   return null;
@@ -84,7 +67,7 @@ function cautionReason(dotKey) {
 function FieldRow({ dotKey, label, type, options, rawConfig, onSave }) {
   const initial = getNestedValue(rawConfig, dotKey);
   const [value, setValue] = useState(initial ?? '');
-  const [status, setStatus] = useState(null); // null | 'saving' | 'saved' | 'error'
+  const [status, setStatus] = useState(null);
   const [errMsg, setErrMsg] = useState(null);
   const locked = isProtectedKey(dotKey);
 
@@ -111,8 +94,7 @@ function FieldRow({ dotKey, label, type, options, rawConfig, onSave }) {
       onSave(dotKey, value);
       setTimeout(() => setStatus(null), 2000);
     } catch (err) {
-      // Surface the server's reason (e.g. "This config key cannot be set via the API")
-      // instead of a silent "Error".
+      // GUARD(test: gui/src/pages/Settings.test.jsx::a refused save shows the reason the server gave): the user would not learn why the save was refused
       setErrMsg(err?.detail || err?.message || 'Save failed.');
       setStatus('error');
       setTimeout(() => { setStatus(null); setErrMsg(null); }, 6000);
@@ -258,14 +240,12 @@ function InitCard() {
   );
 }
 
-// ─── AI Prompts tab ──────────────────────────────────────────────────────────
-
 function PromptEditor() {
   const [prompts, setPrompts]       = useState([]);
   const [loading, setLoading]       = useState(true);
   const [selected, setSelected]     = useState(null);
   const [editValue, setEditValue]   = useState('');
-  const [status, setStatus]         = useState(null); // null|'saving'|'saved'|'error'|'resetting'
+  const [status, setStatus]         = useState(null);
 
   const load = useCallback(() => {
     setLoading(true);
@@ -328,7 +308,6 @@ function PromptEditor() {
 
   return (
     <div style={{ display: 'grid', gridTemplateColumns: '220px 1fr', gap: 20, minHeight: 480 }}>
-      {/* Sidebar */}
       <div style={{ borderRight: '1px solid var(--border-subtle)', paddingRight: 16 }}>
         {prompts.map((p) => (
           <button
@@ -361,7 +340,6 @@ function PromptEditor() {
         </div>
       </div>
 
-      {/* Editor */}
       {selectedPrompt ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div>
@@ -373,6 +351,22 @@ function PromptEditor() {
             </div>
             <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--fg-muted)', marginBottom: 2 }}>{selectedPrompt.description}</div>
             <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--fg-subtle)' }}>Used by: {selectedPrompt.feature}</div>
+            {/* GUARD(test: gui/src/pages/Settings.test.jsx::a prompt override that sfdt ignores is marked as not in use): sfdt ignores the override unless the operator allows it */}
+            {selectedPrompt.ignored && (
+              <div style={{
+                marginTop: 8, padding: '8px 10px', fontSize: 'var(--fs-xs)',
+                background: 'var(--status-conflict-bg, var(--bg-subtle))',
+                color: 'var(--status-conflict-fg, var(--fg-default))',
+                border: '1px solid var(--status-conflict-border, var(--border-subtle))',
+                borderRadius: 'var(--r-sm)',
+              }}>
+                <strong>This override is not in use.</strong> It is saved below and you can edit it,
+                but AI calls are receiving the built-in default. <code>.sfdt/prompts.json</code> is
+                normally committed, so it arrives with the repository rather than from you. To use it,
+                set <code>{selectedPrompt.trustEnvVar || 'SFDT_ALLOW_UNSAFE_CONFIG'}=1</code> in the
+                shell that runs sfdt, then restart.
+              </div>
+            )}
           </div>
 
           <textarea
@@ -436,8 +430,6 @@ function PromptEditor() {
   );
 }
 
-// ─── Flow Core tab ───────────────────────────────────────────────────────────
-
 const FLOW_CORE_CAPABILITIES = [
   'Health rules & scoring',
   'Trigger-conflict detection',
@@ -465,10 +457,7 @@ function FlowCoreTab() {
       .then(setInfo)
       .catch(() => setInfo(null))
       .finally(() => setLoading(false));
-    // The update modal upgrades the CLI, so fetch the CLI update status for its
-    // version row. The server computes updateAvailable (semver.gt), so we only
-    // offer the live update when a genuinely newer CLI exists — never current→current.
-    // Best-effort — /api/check-updates 502s when npm is unreachable.
+    // GUARD(test: gui/src/pages/Settings.test.jsx::offers the update only when the CLI itself has a newer version): the update button must not offer the installed version
     api.checkUpdates()
       .then(setCliUpdate)
       .catch(() => setCliUpdate(null));
@@ -497,7 +486,6 @@ function FlowCoreTab() {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
-      {/* Overview */}
       <div className="card card-pad">
         <div className="section-label" style={{ marginBottom: 12 }}>@sfdt/flow-core</div>
         {info.description && (
@@ -540,7 +528,6 @@ function FlowCoreTab() {
         )}
       </div>
 
-      {/* Capabilities */}
       <div className="card card-pad">
         <div className="section-label" style={{ marginBottom: 12 }}>Capabilities</div>
         <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, color: 'var(--fg-default)', lineHeight: 1.9 }}>
@@ -548,7 +535,6 @@ function FlowCoreTab() {
         </ul>
       </div>
 
-      {/* Integrations */}
       <div className="card card-pad">
         <div className="section-label" style={{ marginBottom: 12 }}>Where it’s integrated</div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -724,7 +710,6 @@ export default function SettingsPage() {
         </div>
       </div>
 
-      {/* Tab bar */}
       <div style={{ display: 'flex', gap: 2, borderBottom: '1px solid var(--border-subtle)', marginBottom: 24 }}>
         {TABS.map((t) => (
           <button

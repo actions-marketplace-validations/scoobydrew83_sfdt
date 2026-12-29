@@ -1,6 +1,7 @@
 import fs from 'fs-extra';
 import path from 'path';
-import { execa } from 'execa';
+import { execa } from '../exec.js';
+import { readFileContained, isContainmentRefusal } from '../safe-path.js';
 
 export function removeComponentFromXml(xml, type, member) {
   const blockPattern = /(<types>[\s\S]*?<\/types>)/g;
@@ -102,7 +103,6 @@ export async function batchRetrieveTypeMembers(orgAlias, type, members, tmpDir) 
 export async function readLocalComponentXml(config, _type, member) {
   if (member.includes('..') || member.includes('/')) return null;
   const { glob } = await import('glob');
-  const fsExtra = (await import('fs-extra')).default;
   const sourcePath = config.defaultSourcePath ?? 'force-app/main/default';
   const root = config._projectRoot ?? process.cwd();
   const absSource = path.join(root, sourcePath);
@@ -118,5 +118,12 @@ export async function readLocalComponentXml(config, _type, member) {
       (f.endsWith('.xml') || f.endsWith('.cls') || f.endsWith('.trigger'))
   );
   if (!xmlFile) return null;
-  return fsExtra.readFile(xmlFile, 'utf8');
+  // GUARD(test: test/lib/gui-server-component-symlink.test.js::refuses a symlink that escapes the source tree): a symlink in the source tree would be followed anywhere on disk
+  try {
+    return await readFileContained(absSource, xmlFile, { label: 'component' });
+  } catch (err) {
+    // GUARD(test: test/lib/gui-server-component-symlink.test.js::refuses a symlink that escapes the source tree): a refused symlink must read as no local component, not as a server error
+    if (isContainmentRefusal(err)) return null;
+    throw err;
+  }
 }

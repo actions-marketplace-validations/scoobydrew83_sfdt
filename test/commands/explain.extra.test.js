@@ -14,6 +14,7 @@ vi.mock('fs-extra', () => ({
     pathExists: vi.fn(),
     readFile: vi.fn(),
     stat: vi.fn(),
+    realpath: async (p) => p,
   },
 }));
 
@@ -25,6 +26,7 @@ vi.mock('../../src/lib/ai.js', () => ({
   isAiAvailable: vi.fn(),
   aiUnavailableMessage: vi.fn().mockReturnValue('AI provider not available'),
   runAiPrompt: vi.fn(),
+  getConfiguredProvider: (config) => config?.ai?.provider || 'claude',
 }));
 
 vi.mock('../../src/lib/output.js', () => ({
@@ -65,6 +67,18 @@ beforeEach(() => {
 });
 
 describe('explain command — additional coverage', () => {
+  it('shows control characters of a deploy result as text', async () => {
+    fs.pathExists.mockResolvedValue(true);
+    const failure = { componentType: 'ApexClass', fullName: 'X', problem: 'bad \u001b]52;c;ZXZpbA==\u0007\u001b[2J end', problemType: 'Error' };
+    const text = JSON.stringify({ status: 1, result: { status: 'Failed', details: { componentFailures: [failure] } } });
+    fs.stat.mockResolvedValue({ size: text.length, isFile: () => true });
+    fs.readFile.mockResolvedValue(text);
+    await createProgram().parseAsync(['node', 'sfdt', 'explain', 'logs/deploy-1.json']);
+    const lines = print.step.mock.calls.flat().join('\n');
+    expect(lines).toContain('ZXZpbA');
+    expect(lines).not.toMatch(/[\u0007\u001b]/);
+  });
+
   it('prints warning when log directory does not exist (no file arg, no --from-stdin)', async () => {
     fs.pathExists.mockResolvedValue(false);
 
@@ -75,8 +89,7 @@ describe('explain command — additional coverage', () => {
   });
 
   it('handles large log file by truncating and printing a warning', async () => {
-    // Generate a log larger than 512 KB
-    const bigLog = 'X'.repeat(600 * 1024); // 600 KB
+    const bigLog = 'X'.repeat(600 * 1024);
     fs.pathExists.mockResolvedValue(true);
     fs.readFile.mockResolvedValue(bigLog);
     isAiAvailable.mockResolvedValue(false);
@@ -84,21 +97,14 @@ describe('explain command — additional coverage', () => {
     await createProgram().parseAsync(['node', 'sfdt', 'explain', 'logs/big.log']);
 
     expect(print.warning).toHaveBeenCalledWith(expect.stringContaining('KB'));
-    // AI disabled — heuristic only (no matches = info message)
     expect(print.info).toHaveBeenCalled();
   });
 
   it('sets exitCode 1 when file path is outside project root (safeResolvePath throws)', async () => {
-    // safeResolvePath throws when the resolved path is outside projectRoot
-    // We achieve this by giving a path that escapes the project root
-    // Note: the actual check in safeResolvePath uses realpath/resolve — with /project as root,
-    // /project/../etc/passwd would escape. But since we're using mocked fs, we need the
-    // path.resolve result to escape: provide an absolute path outside /project.
     fs.pathExists.mockResolvedValue(false);
 
     await createProgram().parseAsync(['node', 'sfdt', 'explain', '/etc/passwd']);
 
-    // Either it fails with "outside project" or "not found" — either way exitCode is 1
     expect(process.exitCode).toBe(1);
   });
 
@@ -108,7 +114,6 @@ describe('explain command — additional coverage', () => {
       logDir: '/custom/logs',
     };
     loadConfig.mockResolvedValue(configWithLogDir);
-    // logDir exists but is empty
     fs.pathExists.mockResolvedValue(true);
     const { glob } = await import('glob');
     const globMock = vi.mocked(glob);
@@ -116,7 +121,8 @@ describe('explain command — additional coverage', () => {
 
     await createProgram().parseAsync(['node', 'sfdt', 'explain']);
 
-    expect(print.warning).toHaveBeenCalledWith(expect.stringContaining('No log files'));
+    expect(globMock).toHaveBeenCalledWith(expect.any(Array), expect.objectContaining({ cwd: '/custom/logs' }));
+    expect(print.warning).toHaveBeenCalledWith(expect.stringContaining('No deploy log'));
     expect(process.exitCode).toBe(1);
   });
 

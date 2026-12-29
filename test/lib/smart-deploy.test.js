@@ -4,6 +4,10 @@ vi.mock('../../src/lib/git-utils.js', () => ({
   isSafeGitRef: vi.fn(() => true),
   resolveBaseRef: vi.fn(async (base) => base),
   diffNameStatus: vi.fn(),
+  listFilesAtRef: vi.fn(),
+  isIgnoredByGit: vi.fn(async () => false),
+  listRepositoryLinks: vi.fn(async () => []),
+  showFileAtRef: vi.fn(async () => null),
 }));
 
 vi.mock('fs-extra', () => ({
@@ -18,7 +22,8 @@ vi.mock('fs-extra', () => ({
 }));
 
 import fs from 'fs-extra';
-import { diffNameStatus, isSafeGitRef } from '../../src/lib/git-utils.js';
+import { diffNameStatus, isSafeGitRef, listFilesAtRef, listRepositoryLinks, showFileAtRef } from '../../src/lib/git-utils.js';
+import { sfArgvProblem, sfFixture } from '../helpers/sf-flags.js';
 import {
   computeDelta,
   parseNoOverwrite,
@@ -28,16 +33,24 @@ import {
   scanTestClassSources,
   checkTestForHints,
   runTestForHintsCheck,
+  buildSmartDeployArgs,
   prepareSmartDeploy,
   RELEVANT_TESTS_BETA_API,
-  RELEVANT_TESTS_GA_API,
 } from '../../src/lib/smart-deploy.js';
+import * as smartDeployModule from '../../src/lib/smart-deploy.js';
+import { refFilesOfDiff } from '../helpers/git-stub.js';
 
 const config = { defaultSourcePath: 'force-app/main/default', packageDirectories: [{ path: 'force-app/main/default' }] };
 
 beforeEach(() => {
   vi.resetAllMocks();
   isSafeGitRef.mockReturnValue(true);
+  listFilesAtRef.mockImplementation(async (ref) => {
+    const diff = await diffNameStatus.mock.results.at(-1)?.value;
+    const lists = refFilesOfDiff(diff?.stdout ?? '');
+    return ref === 'HEAD' ? lists.head : lists.base;
+  });
+  showFileAtRef.mockResolvedValue(null);
 });
 
 describe('computeDelta', () => {
@@ -55,6 +68,14 @@ describe('computeDelta', () => {
     expect(delCount).toBe(1);
     expect(additive.ApexClass).toEqual(['Foo']);
     expect(destructive.ApexClass).toEqual(['Bar']);
+  });
+
+  it('deletes nothing when git cannot list the links and submodules', async () => {
+    diffNameStatus.mockResolvedValueOnce({ exitCode: 0, stdout: 'D\tforce-app/main/default/classes/Bar.cls', stderr: '' });
+    listRepositoryLinks.mockResolvedValueOnce(null);
+    const { destructive, notDeleted } = await computeDelta({ base: 'main', projectRoot: '/p', config });
+    expect(destructive).toEqual({});
+    expect(notDeleted[0].reason).toContain('git cannot list the links and submodules');
   });
 
   it('throws on an unsafe git ref', async () => {
@@ -127,31 +148,30 @@ describe('selectTestLevel', () => {
     expect(r.tests).toEqual([]);
   });
 
-  it('never emits RunRelevantTests for production while beta (no GA)', () => {
+  it('never emits RunRelevantTests for production (Beta)', () => {
     const r = selectTestLevel({ ApexClass: ['Foo'] }, { isProd: true, useRelevantTests: true });
     expect(r.testLevel).toBe('RunLocalTests');
   });
 
-  it('allows RunRelevantTests on production once GA is detected', () => {
-    const r = selectTestLevel(
+  it('U004: has no version-projected GA switch for RunRelevantTests', () => {
+    expect(smartDeployModule.RELEVANT_TESTS_GA_API).toBeUndefined();
+    const prod = selectTestLevel(
       { ApexClass: ['Foo'] },
       { isProd: true, useRelevantTests: true, relevantTestsGa: true },
     );
-    expect(r.testLevel).toBe('RunRelevantTests');
-    expect(r.reason).toContain('GA');
-  });
-
-  it('GA alone (no opt-in) keeps RunLocalTests on production', () => {
-    const r = selectTestLevel({ ApexClass: ['Foo'] }, { isProd: true, relevantTestsGa: true });
-    expect(r.testLevel).toBe('RunLocalTests');
-  });
-
-  it('GA + opt-in also overrides downgradeTestsOnNonProd=false', () => {
-    const r = selectTestLevel(
+    expect(prod.testLevel).toBe('RunLocalTests');
+    const noDowngrade = selectTestLevel(
       { ApexClass: ['Foo'] },
       { isProd: false, downgradeTestsOnNonProd: false, useRelevantTests: true, relevantTestsGa: true },
     );
+    expect(noDowngrade.testLevel).toBe('RunLocalTests');
+  });
+
+  it('U004: the non-prod reason says beta, never GA', () => {
+    const r = selectTestLevel({ ApexClass: ['Foo'] }, { isProd: false, useRelevantTests: true, relevantTestsGa: true });
     expect(r.testLevel).toBe('RunRelevantTests');
+    expect(r.reason).toContain('beta');
+    expect(r.reason).not.toContain('GA');
   });
 
   it('keeps the more-minimal branches when opted in', () => {
@@ -179,6 +199,13 @@ describe('prepareSmartDeploy useRelevantTests API gate', () => {
     const cfg = { ...config, sourceApiVersion: '66.0', deployment: { smart: { useRelevantTests: true } } };
     const prep = await prepareSmartDeploy({ base: 'main', projectRoot: '/p', config: cfg });
     expect(prep.testLevel).toBe('RunRelevantTests');
+  });
+
+  it('U004: a production deploy stays on RunLocalTests even on a project at API 68 or later', async () => {
+    mockApexDiff();
+    const cfg = { ...config, sourceApiVersion: '68.0', deployment: { smart: { useRelevantTests: true } } };
+    const prep = await prepareSmartDeploy({ base: 'main', projectRoot: '/p', config: cfg, isProd: true });
+    expect(prep.testLevel).toBe('RunLocalTests');
   });
 
   it('falls back to RunLocalTests when sourceApiVersion < 66', async () => {
@@ -355,12 +382,102 @@ describe('prepareSmartDeploy temp-dir cleanup', () => {
       stdout: 'A\tforce-app/main/default/classes/Foo.cls',
       stderr: '',
     });
-    // beforeEach's resetAllMocks clears the module-level fs defaults — re-set them.
     fs.mkdtemp.mockResolvedValue('/tmp/sfdt-smart-x');
     fs.pathExists.mockResolvedValue(false);
     fs.remove.mockResolvedValue(undefined);
     fs.writeFile.mockRejectedValueOnce(new Error('disk full'));
     await expect(prepareSmartDeploy({ base: 'main', projectRoot: '/p', config })).rejects.toThrow('disk full');
     expect(fs.remove).toHaveBeenCalledWith('/tmp/sfdt-smart-x');
+  });
+});
+
+describe('prepareSmartDeploy API version fallback', () => {
+  it('U008: a project without sourceApiVersion gets the api-version registry value, not 63.0', async () => {
+    const { CURRENT_API_VERSION } = await import('../helpers/current-api-version.js');
+    diffNameStatus.mockResolvedValueOnce({
+      exitCode: 0,
+      stdout: 'A\tforce-app/main/default/classes/Foo.cls',
+      stderr: '',
+    });
+    fs.mkdtemp.mockResolvedValue('/tmp/sfdt-smart-x');
+    fs.pathExists.mockResolvedValue(false);
+    fs.writeFile.mockResolvedValue(undefined);
+    await prepareSmartDeploy({ base: 'main', projectRoot: '/p', config });
+    const [, xml] = fs.writeFile.mock.calls.find(([p]) => String(p).endsWith('package.xml'));
+    expect(xml).toContain(`<version>${CURRENT_API_VERSION}</version>`);
+    expect(xml).not.toContain('<version>63.0</version>');
+  });
+});
+
+describe('prepareSmartDeploy unmapped changed files', () => {
+  const unmappedDiff = [
+    'A\tforce-app/main/default/classes/Foo.cls',
+    'A\tforce-app/main/default/brandNewThings/Thing.brandNewThing-meta.xml',
+  ].join('\n');
+
+  it('U007: fails, and writes no manifest, when a changed file maps to no metadata type', async () => {
+    diffNameStatus.mockResolvedValueOnce({ exitCode: 0, stdout: unmappedDiff, stderr: '' });
+    fs.mkdtemp.mockResolvedValue('/tmp/sfdt-smart-x');
+    fs.pathExists.mockResolvedValue(false);
+    fs.writeFile.mockResolvedValue(undefined);
+
+    const err = await prepareSmartDeploy({ base: 'main', projectRoot: '/p', config }).catch((e) => e);
+
+    expect(err).toBeInstanceOf(Error);
+    expect(err.code).toBe('UNMAPPED_FILES');
+    expect(err.files).toEqual(['force-app/main/default/brandNewThings/Thing.brandNewThing-meta.xml']);
+    expect(err.message).toContain('Thing.brandNewThing-meta.xml');
+    expect(fs.mkdtemp).not.toHaveBeenCalled();
+    expect(fs.writeFile).not.toHaveBeenCalled();
+  });
+
+  it('U007: computeDelta still reports the unmapped files to callers that only describe a diff', async () => {
+    diffNameStatus.mockResolvedValueOnce({ exitCode: 0, stdout: unmappedDiff, stderr: '' });
+    const delta = await computeDelta({ base: 'main', projectRoot: '/p', config });
+    expect(delta.additive).toEqual({ ApexClass: ['Foo'] });
+    expect(delta.unknown).toEqual(['force-app/main/default/brandNewThings/Thing.brandNewThing-meta.xml']);
+  });
+});
+
+describe('buildSmartDeployArgs', () => {
+  const prep = (over = {}) => ({
+    manifestPath: '/tmp/sfdt-smart-x/package.xml',
+    testLevel: 'RunLocalTests',
+    tests: [],
+    destructivePath: null,
+    ...over,
+  });
+
+  it('U001: a check-only run with NoTestRun never reaches sf project deploy validate', () => {
+    const args = buildSmartDeployArgs(prep({ testLevel: 'NoTestRun' }), 'dev', { checkOnly: true });
+    expect(args.slice(0, 3)).toEqual(['project', 'deploy', 'start']);
+    expect(args).toContain('--dry-run');
+    expect(args).toEqual(expect.arrayContaining(['--test-level', 'NoTestRun']));
+    expect(sfArgvProblem(args)).toBeNull();
+  });
+
+  it('U001: every test level the planner picks gives a check-only argv the installed CLI accepts', () => {
+    for (const testLevel of ['NoTestRun', 'RunSpecifiedTests', 'RunLocalTests', 'RunRelevantTests']) {
+      const tests = testLevel === 'RunSpecifiedTests' ? ['FooTest'] : [];
+      const args = buildSmartDeployArgs(prep({ testLevel, tests }), 'dev', { checkOnly: true });
+      expect(sfArgvProblem(args), testLevel).toBeNull();
+    }
+  });
+
+  it('U001: a check-only run that runs tests still uses sf project deploy validate', () => {
+    const args = buildSmartDeployArgs(prep({ testLevel: 'RunSpecifiedTests', tests: ['FooTest'] }), 'dev', { checkOnly: true });
+    expect(args).toEqual([
+      'project', 'deploy', 'validate', '--manifest', '/tmp/sfdt-smart-x/package.xml', '--target-org', 'dev',
+      '--test-level', 'RunSpecifiedTests', '--tests', 'FooTest',
+    ]);
+  });
+
+  it('U001: a real deploy is sf project deploy start without --dry-run, with the destructive manifest', () => {
+    const args = buildSmartDeployArgs(prep({ testLevel: 'NoTestRun', destructivePath: '/tmp/sfdt-smart-x/destructiveChanges.xml' }), 'dev');
+    expect(args).toEqual([
+      'project', 'deploy', 'start', '--manifest', '/tmp/sfdt-smart-x/package.xml', '--target-org', 'dev',
+      '--test-level', 'NoTestRun', '--post-destructive-changes', '/tmp/sfdt-smart-x/destructiveChanges.xml',
+    ]);
+    expect(sfArgvProblem(args)).toBeNull();
   });
 });

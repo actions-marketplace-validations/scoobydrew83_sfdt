@@ -3,12 +3,13 @@ import fs from 'fs-extra';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { loadConfig } from '../lib/config.js';
-import { isAiAvailable, runAiPrompt, providerSupportsAgenticTools } from '../lib/ai.js';
+import { isAiAvailable, runAiPrompt } from '../lib/ai.js';
 import { gatherGitLog, frameProvidedContext } from '../lib/ai-context.js';
 import { getPrompt, interpolate } from '../lib/prompts.js';
 import { print } from '../lib/output.js';
-import { execa } from 'execa';
+import { execa } from '../lib/exec.js';
 import { resolveExitCode } from '../lib/exit-codes.js';
+import { containmentRoots, ensureDirContained, readFileContained, writeFileContained } from '../lib/safe-path.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -58,7 +59,8 @@ export function registerChangelogCommand(program) {
         const changelogRelPath = resolveChangelogPath(config, options.package);
         const changelogPath = path.join(projectRoot, changelogRelPath);
 
-        await fs.ensureDir(path.dirname(changelogPath));
+        const roots = containmentRoots(projectRoot, path.dirname(changelogPath));
+        await ensureDirContained(roots, path.dirname(changelogPath), { label: 'changelog' });
 
         if (!(await fs.pathExists(changelogPath))) {
           const label = options.package ? `${changelogRelPath}` : 'CHANGELOG.md';
@@ -74,7 +76,7 @@ export function registerChangelogCommand(program) {
           if (create) {
             const template =
               '# Changelog\n\nAll notable changes to this project will be documented in this file.\n\n## [Unreleased]\n\n### Added\n\n### Fixed\n\n### Changed\n';
-            await fs.writeFile(changelogPath, template);
+            await writeFileContained(roots, changelogPath, template, { label: 'changelog' });
             print.success(`Created ${label}`);
           } else {
             return;
@@ -98,21 +100,18 @@ export function registerChangelogCommand(program) {
           ...(pkg ? { packagePath: pkg.path, packageName: pkg.name } : {}),
         });
 
-        // HTTP providers can't run `git log` themselves — pre-gather it.
-        if (!providerSupportsAgenticTools(config)) {
-          const gitLog = await gatherGitLog(projectRoot, {
-            limit: options.limit,
-            pkgPath: pkg?.path,
-          });
-          prompt += frameProvidedContext('Git history', gitLog);
-        }
+        // GUARD(test: test/commands/changelog.test.js::passes the git history in the prompt and grants only Read): granting the model git log grants a file write
+        const gitLog = await gatherGitLog(projectRoot, {
+          limit: options.limit,
+          pkgPath: pkg?.path,
+        });
+        prompt += frameProvidedContext('Git history', gitLog);
 
         print.header('AI Changelog Generation');
-        // Capture (not interactive) so the generated entries are returned on
-        // stdout and can be appended to the changelog.
+        // GUARD(test: test/commands/changelog.test.js::captures the AI answer instead of running interactively): interactive mode would return no entries to append
         const response = await runAiPrompt(prompt, {
           config,
-          allowedTools: ['Bash(git log:*)', 'Read'],
+          allowedTools: ['Read'],
           cwd: projectRoot,
           aiEnabled: true,
           interactive: false,
@@ -137,15 +136,15 @@ export function registerChangelogCommand(program) {
           ]);
 
           if (apply) {
-            const currentContent = await fs.readFile(changelogPath, 'utf8');
+            const currentContent = await readFileContained(roots, changelogPath, { label: 'changelog' });
             const unreleasedTag = '## [Unreleased]';
 
             if (currentContent.includes(unreleasedTag)) {
               const parts = currentContent.split(unreleasedTag);
               const newContent = `${parts[0]}${unreleasedTag}\n\n${entries}\n${parts[1]}`;
-              await fs.writeFile(changelogPath, newContent);
+              await writeFileContained(roots, changelogPath, newContent, { label: 'changelog' });
             } else {
-              await fs.appendFile(changelogPath, `\n\n${entries}\n`);
+              await writeFileContained(roots, changelogPath, `${currentContent}\n\n${entries}\n`, { label: 'changelog' });
             }
             print.success(`Updated ${changelogRelPath}`);
           }
@@ -181,6 +180,8 @@ export function registerChangelogCommand(program) {
 
         const changelogRelPath = resolveChangelogPath(config, options.package);
         const changelogPath = path.join(config._projectRoot, changelogRelPath);
+
+        await readFileContained(containmentRoots(config._projectRoot, path.dirname(changelogPath)), changelogPath, { label: 'changelog' });
 
         print.info(`Releasing version ${version} in ${changelogRelPath}...`);
 

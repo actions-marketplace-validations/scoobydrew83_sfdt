@@ -1,3 +1,6 @@
+// Portions derived from SF Flow Utility Toolkit (c) 2026 Mark Jones,
+// MIT License. See THIRD_PARTY_NOTICES.md.
+
 import { detectContext, CONTEXTS } from '../lib/context-detector.js';
 import type { Feature } from '../lib/feature-registry.js';
 import { showToast } from '../ui/toast.js';
@@ -13,7 +16,6 @@ interface DiffRow {
 
 function scrapeDiffRows(doc: Document): DiffRow[] {
   const rows: DiffRow[] = [];
-  // Selectors target the Salesforce Compare Versions table.
   const trs = doc.querySelectorAll('table.slds-table tbody tr');
   for (const tr of trs) {
     const cells = Array.from(tr.querySelectorAll('td'));

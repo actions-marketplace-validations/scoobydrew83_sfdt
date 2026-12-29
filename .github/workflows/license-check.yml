@@ -1,11 +1,9 @@
 name: License Check
 
 on:
+  # GUARD(test: test/workflow-guards.test.js::the license check reports on every pull request, because main requires it): a required check that never reports blocks the pull request forever
   pull_request:
     branches: [main]
-    paths:
-      - 'package.json'
-      - 'package-lock.json'
   push:
     branches: [main]
     paths:

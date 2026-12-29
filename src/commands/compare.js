@@ -8,6 +8,8 @@ import { diffInventories } from '../lib/org-diff.js';
 import { renderPackageXml } from '../lib/metadata-mapper.js';
 import { safeResolvePath } from '../lib/project-detect.js';
 import { compareOrgReleases, releaseMismatchWarning } from '../lib/org-release.js';
+import { defaultApiVersion } from '../lib/api-version-default.js';
+import { assertOwnFile } from '../lib/safe-path.js';
 
 export function registerCompareCommand(program) {
   program
@@ -26,8 +28,6 @@ export function registerCompareCommand(program) {
         print.header(`Comparing ${source} → ${target}`);
         print.info('Fetching source inventory…');
 
-        // Heads-up when comparing two orgs on different Salesforce releases —
-        // best-effort, never fatal (skips org↔local and undetectable orgs).
         const releaseCmp = await compareOrgReleases(source, target);
         const releaseWarning = releaseMismatchWarning(releaseCmp, source, target);
         if (releaseWarning) print.warning(releaseWarning);
@@ -41,6 +41,7 @@ export function registerCompareCommand(program) {
         const items = diffInventories(sourceMap, targetMap);
 
         const resultPath = path.join(logDir, 'compare-latest.json');
+        assertOwnFile(resultPath);
         await fs.ensureDir(logDir);
         await fs.outputJson(
           resultPath,
@@ -63,7 +64,7 @@ export function registerCompareCommand(program) {
             if (!manifestMeta[item.type]) manifestMeta[item.type] = [];
             manifestMeta[item.type].push(item.member);
           }
-          const xml = renderPackageXml(manifestMeta, config.sourceApiVersion ?? '63.0');
+          const xml = renderPackageXml(manifestMeta, config.sourceApiVersion || defaultApiVersion());
           const safeOutput = safeResolvePath(config._projectRoot, options.output);
           await fs.outputFile(safeOutput, xml);
           print.success(`Package.xml written to ${options.output}`);

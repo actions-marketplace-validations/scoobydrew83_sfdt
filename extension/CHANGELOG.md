@@ -4,6 +4,204 @@ All notable changes to `@sfdt/extension` are documented here. Format follows [Ke
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-26
+
+Works with `@sfdt/cli` 0.27.0 or later. Activating, deactivating, deploying and rolling back a flow
+through `sfdt ui` needs `@sfdt/cli` 0.30.0 or later, which speaks bridge protocol 1.5.
+
+### Changed
+
+- **Flow Trigger Explorer Enhancer is now part of Trigger Conflicts** (V17). Trigger Conflicts opens on
+  "All triggered flows", the cross-object list, from one query and without `sfdt ui`; it now also shows
+  each flow's trigger order. "Conflicts" is the second view and reads only the flows that share an
+  object, timing and event. The old feature id `flow-trigger-explorer-enhancer` still counts for one
+  minor release, in saved options and in the kill-switch file. When the old and the new id disagree,
+  the tool is off.
+- **Conflicts reads each flow's trigger order** (U096, U149). A group lists its flows in the sequence
+  Salesforce documents and is flagged only when a flow has no order of its own there: none set, a value
+  shared with another flow, an order or paths that could not be read, only scheduled or asynchronous
+  paths, or a before-delete flow. The panel no longer says that the
+  order is never guaranteed. A flow whose definition the org does not return, such as one from a
+  managed package, is listed from its `FlowDefinitionView` record instead of being left out. That
+  record does not say whether an after-save flow has only scheduled or asynchronous paths, so its group
+  stays flagged and says to check the flow in Salesforce's Flow Trigger Explorer. A before-save flow
+  cannot have such paths, so an unread one does not flag its group for that reason. Flows are
+  grouped by the API name of their object, not its label, and named by their full API name; one
+  whose object the org does not name is listed as not compared when it may share a trigger with
+  another flow.
+
+### Deprecated
+
+- **The native messaging host as a way to reach sfdt** (V18). `sfdt ui` on localhost is the supported
+  connection; the host will be removed in a future release. "Native messaging host only" is no longer
+  offered under Options → Preferred transport, and a stored one is read as **Auto**. The published
+  extension cannot use a host, because it does not request Chrome's `nativeMessaging` permission. In a
+  custom build that has `nativeMessaging`, an installed host stays usable until the removal: Auto now
+  also tries it when `sfdt ui` has not been paired or refuses the token, not only when it is not
+  running. Error messages no longer suggest installing it.
+
+### Fixed
+
+- **The release badge says "Preview" only for orgs that can run a preview** (U119): sandboxes,
+  Developer Edition orgs (pre-release sign-ups) and scratch or trial orgs. A production org that
+  Salesforce upgraded ahead of the calendar cut-over (first-wave production orgs get the new release
+  about two weeks early) shows the new release without the Preview marker, and its hover text says
+  "new release, ahead of the calendar". The API version audit and the Workspace release badge,
+  which do not read the org's kind, say "ahead of the calendar" for such an org instead of
+  "preview".
+- **Trigger Conflicts: Activate and Deactivate change the org you are looking at, or nothing.**
+  The request named a flow and a version and no org, so sfdt changed the flow in whatever org its
+  project pointed at, which could be production while the tab showed a sandbox. The request now
+  carries the id of the org open in the tab, and sfdt refuses it when its target org is a
+  different org; the row shows "Failed" with the reason and the flow keeps its state. Nothing is
+  sent when the tab's org id cannot be read. **Deactivate asks for confirmation** before anything
+  is sent. A failed action no longer shows "Inactive" beside a flow that is still active.
+- **Deploy or Rollback (Flow Builder) is bound to the org in the tab** in the same way: the
+  request carries the browser org's id and sfdt refuses it for any other org.
+- **These four requests reach only a bridge that checks the org.** A CLI older than bridge
+  protocol 1.5 ignores the org id, so the extension must not send to one. The bridge client asks
+  the localhost bridge for its protocol version on the address the request goes to, before every
+  such request, and sends only to 1.5 or later; it sends once, to localhost only, never to the
+  native messaging host, whatever the transport setting. A version learned any other way (the
+  background ping, the native host, an earlier request) is not used, so an older `sfdt ui`
+  started on the same port is refused on the next click. When `sfdt ui` does not answer, the
+  message no longer suggests installing the native messaging host, which cannot run these
+  actions, and a bridge on another major protocol version is reported as that, not as "not
+  running".
+- **Bridge protocol `1.4` → `1.5`**: `deploy` and `rollback` requests carry a required `orgId`;
+  new error codes `ORG_MISMATCH` and `ORG_UNVERIFIED`.
+
+Deploy, Rollback, Activate and Deactivate need `@sfdt/cli` with bridge protocol 1.5 or later
+(the release that carries this change). With an older CLI the extension sends none of them and
+says to update the CLI; every other bridge feature keeps working. The four need `sfdt ui` on
+localhost: with **Preferred transport** set to "Native messaging host only" they are
+refused with a message to switch to Auto or Localhost (the native host never ran them; before,
+the click ended in "not available").
+
+### Added
+
+- **Flow Scanner and Run Health Check** also flag unused resources, elements that cannot be reached from the start, loops with no next-value connector, External Services callouts on the path a trigger runs at once, and wait elements in triggered flows; flows with these issues score lower.
+
+## [0.18.0] - 2026-12-21
+
+Works with `@sfdt/cli` 0.27.0 or later; the bridge protocol is unchanged. The Drift Check tool
+returns components and a status only with `@sfdt/cli` 0.29.0 or later, where the bridge `drift`
+kind was fixed.
+
+### Deprecated
+
+- **The Apex Test Runner tool is labelled as superseded** (V10). Its window now says Web Console
+  can run a single method, a class or all tests, that this tool will be removed in a future
+  release, and links to the Web Console guide for Apex tests on developer.salesforce.com. The tool
+  itself still works. Before it is removed, the coverage panel's empty state will point at Web
+  Console or get its own run-local-tests button.
+
+### Fixed
+
+- **The API version follows the org.** Every REST, Tooling and SOAP call was pinned to
+  `v62.0`, six releases behind. The extension now starts at the version of the release before
+  the GA one, which every production org serves on any date (Salesforce upgrades production
+  instances over several release weekends, some of them after the date counted as GA), and,
+  once per session (page load, or an
+  org switch in the Workspace), reads the org's highest version from `/services/data` and uses
+  it everywhere, including the Event Streaming Monitor's CometD connection. An answer that
+  arrives after an org switch is ignored. If the list cannot be read, the starting version
+  stays in place and a later call, at least 30 seconds on, reads it again. The "Salesforce API"
+  status lines in the Schema Browser and Metadata Retrieve, and the REST Explorer's default
+  path, update when the org's version arrives.
+- **Flow Quality and Flow Health Check** measured a flow's API version against a fixed 65.
+  They now measure it against the org's version.
+
+## [0.17.0] - 2026-10-02
+
+Requires `@sfdt/cli` 0.27.0 or later for CLI snapshots that record an org ID; without one, CLI
+snapshots are left out of the Index view.
+
+### Added
+
+- Org Health has an **Index view** that groups the same checks under the eight AI-Readiness
+  Index dimensions, using the `@sfdt/flow-core` mapping that `sfdt audit --index` uses. With the
+  bridge offline it groups the five in-browser checks and names the CLI checks each dimension
+  is missing. **Copy evidence pack** copies the grouping as Markdown for an assessment
+  write-up. It is local clipboard only, and nothing leaves the browser. Dimensions show their
+  worst check, not a score. CLI snapshots taken against a different org than the one in the
+  browser, or with no org ID to check, are left out. A warning at the top of the view and of
+  the copied pack says so.
+
+## [0.16.1] - 2026-09-25
+
+### Added
+
+- Added THIRD_PARTY_NOTICES.md crediting SF Flow Utility Toolkit by Mark Jones (MIT). It is
+  bundled into the extension package from `public/`, and an Acknowledgements section in the
+  README points to it.
+
+### Changed
+
+- The context detector and the eleven Flow features derived from SF Flow Utility Toolkit carry
+  an attribution header, and comments that referenced upstream internals are reworded.
+  No behaviour change.
+- `@sfdt/flow-core` dependency widened to `^0.15.0`.
+- The Chrome Web Store description links to the third-party notices, next to the source and
+  privacy links.
+- Store assets refreshed:
+  - Featured screenshots 1, 3 and 4 recaptured (Workspace home, Schema Browser, SOQL Runner
+    in SOSL mode).
+  - Slot 5 is now the side panel (`final_05-side-panel.png`).
+  - Both promo tiles regenerated for the 49-feature catalog.
+
+## [0.16.0] - 2026-09-07
+
+### Added
+
+- **Quality Results — the last `sfdt quality` run, in the Workspace (C-P5-1).** Salesforce Code
+  Analyzer findings from the CLI, rendered as a per-file issue list: severity, line, rule id,
+  message, and engine attribution (pmd, eslint, …), grouped by file worst-first, filterable by
+  severity and by engine. Each file that maps to a Setup component gets "Open in Setup", which
+  resolves the record Id through the Tooling API and deep-links to the component itself,
+  falling back to the type's Setup list rather than a dead link when the org has no such row.
+
+  **A skipped scan is never shown as a pass.** `scripts/quality/code-analyzer.sh` emits an
+  explicit skipped marker when Code Analyzer is missing or its run failed, and a skipped run
+  reports zero violations exactly like a clean one — so the viewmodel decides the verdict from
+  the marker *first* and the violation count only afterwards. SKIPPED renders as a warning
+  callout naming the reason, with the clean-run wording suppressed (J-1 policy parity with the
+  CLI and the dashboard).
+
+  Bridge-backed and read-only: a Code Analyzer sweep is minutes of work, so nothing here starts
+  one — it reads what the CLI already recorded. Off-bridge, absent-run, and unauthorized states
+  each explain the setup step rather than showing an empty (and therefore falsely clean) panel.
+  Default on, no new permission.
+
+### Changed
+
+- **Bridge protocol `1.3` → `1.4`** — one additive read-only request kind, `quality.results`,
+  implemented by both transports (HTTP bridge and native messaging host). It returns the latest
+  `logs/quality-latest.json` through the same `readQuality` parser the dashboard's
+  `GET /api/quality` uses, so the Chrome panel and the dashboard cannot disagree about a run.
+  Minor bump, so an older bridge and a newer extension still talk (negotiation warns); an older
+  bridge answers the new kind with `REQUEST_INVALID`, which the panel surfaces with its hint.
+- Chrome Web Store listing synced to the 49-feature catalog (bullet + counts for Quality
+  Results). Permission set **unchanged** — verified against `wxt.config.ts`.
+
+### Changed
+
+- **Migrated to zod 4.** Settings validation moves from zod 3 to 4. Two things changed
+  upstream and both are handled: the schema internals the options page reads to render
+  fields moved to public accessors (`.shape`, `.options`, `.unwrap()`), and `.default()`
+  stopped re-parsing its argument.
+
+  That second one mattered. In zod 3, `.default({})` on a settings block filled in each
+  field's own default; in zod 4 it returns `{}` verbatim. Left unchanged, a profile with
+  nothing stored would have loaded `bridge`, `telemetry`, and `activityLog` as empty
+  objects — no SMTP port, no shortcut, no highlight colour. The seven affected containers
+  now use `.prefault({})`, which restores the zod 3 behaviour. Every `.default(` in the
+  settings schema was reviewed individually, because this failure mode is invisible to
+  both the compiler and any test that does not assert on a default.
+
+  Authoritative validation is unchanged; the accessor moves are confined to the rendering
+  helper.
+
 ## [0.15.0] - 2026-08-25
 
 ### Added

@@ -12,10 +12,10 @@ import {
   type MessageBus,
 } from '../lib/salesforce-api.js';
 import type { SfApiFetchResponse } from '../lib/sf-api-proxy.js';
+import { expectedGaApiVersion } from '@sfdt/flow-core';
 
-// Pinned as literals on purpose: importing the constants from the module under
-// test would make every budget assertion tautological. If someone changes a
-// budget, these must be changed with intent.
+const BASELINE_VERSION = `${expectedGaApiVersion(new Date()) - 1}.0`;
+
 const READ_TIMEOUT_MS = 30_000;
 const WRITE_TIMEOUT_MS = 120_000;
 
@@ -26,18 +26,12 @@ function fakeWin(href: string): Window {
   } as unknown as Window;
 }
 
-// A message bus that answers the two worker routes the client uses:
-//  - sfApiFetch  → a proxied REST/Tooling/SOAP response (bodyText, never a sid)
-//  - getSidForUrls → the Event-Monitor session bridge (temporary PR2 exception)
-// `proxy` may be a single response or a queue consumed in call order.
 function makeBus(opts: {
   proxy?: SfApiFetchResponse | SfApiFetchResponse[];
-  sids?: Record<string, string | null>;
 }): MessageBus {
   const queue = Array.isArray(opts.proxy) ? [...opts.proxy] : null;
   return {
     sendMessage: vi.fn(async (msg: { action?: string }) => {
-      if (msg.action === 'getSidForUrls') return { ok: true, sids: opts.sids ?? {} };
       if (msg.action === 'sfApiFetch') {
         if (queue) return queue.shift() ?? { ok: false, errors: [] };
         return opts.proxy ?? { ok: false, errors: [] };
@@ -94,17 +88,13 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
       expect(sent.action).toBe('sfApiFetch');
       expect(sent.kind).toBe('json');
       expect(sent.method).toBe('GET');
-      expect(sent.endpoint).toBe('/services/data/v62.0/query');
+      expect(sent.endpoint).toBe(`/services/data/v${BASELINE_VERSION}/query`);
       expect(sent.query).toEqual({ q: 'SELECT Id FROM Account' });
       expect(sent.targetOrigin).toBe('https://x.lightning.force.com');
-      // The client must never send a sid or an Authorization header.
       expect(JSON.stringify(sent)).not.toContain('Authorization');
       expect(JSON.stringify(sent).toLowerCase()).not.toContain('bearer');
     });
 
-    // SOAP service paths take a bare version ("62.0"); REST paths take the "v"
-    // prefix. Concatenating apiVersion raw shipped /services/Soap/m/v62.0, which
-    // SF rejects with "Invalid Api version specified on URL".
     it.each([
       ['Enterprise', 'c'],
       ['Partner', 'u'],
@@ -132,9 +122,9 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
         unknown
       >;
       expect(sent.endpoint).toMatch(
-        new RegExp(`^/services/Soap/${slug}/62\\.0(\\?|$)`),
+        new RegExp(`^/services/Soap/${slug}/${BASELINE_VERSION.replace('.', '\\.')}(\\?|$)`),
       );
-      expect(sent.endpoint).not.toContain('/v62.0');
+      expect(sent.endpoint).not.toContain(`/v${BASELINE_VERSION}`);
     });
 
     it('serialises the request body for apiRequest', async () => {
@@ -225,10 +215,6 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
     });
   });
 
-  // The org tells us WHICH field it rejected. Before P4-1 that was flattened
-  // into one prose string and thrown away, so no caller could render an error
-  // against the field it belongs to. The records are now carried alongside the
-  // message — additively: `.message`, `sfdtKind` and `.status` are unchanged.
   describe('SalesforceRestError (structured rejection bodies)', () => {
     function restFailure(errorText: string, status = 400): MessageBus {
       return makeBus({
@@ -266,9 +252,6 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
     });
 
     it('leads with the org text unchanged, then adds the code, field and advice', async () => {
-      // Every caller reads only `.message`, so the guidance has to live there to
-      // reach a user. The org's own first line is preserved byte-for-byte and is
-      // never replaced — our text is only ever appended below it.
       const err = await failWith(
         '[{"message":"Value too long","errorCode":"STRING_TOO_LONG","fields":["Name"]}]',
       );
@@ -282,7 +265,6 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
     });
 
     it('normalises a record with no fields[] to an empty array, not undefined', async () => {
-      // Object-level validation rules and trigger addError() on the record.
       const err = await failWith(
         '[{"message":"Close date must be in the future","errorCode":"FIELD_CUSTOM_VALIDATION_EXCEPTION"}]',
       );
@@ -310,10 +292,6 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
     });
 
     it('renders a body with no errorCode in full, even though it is not the org', () => {
-      // Classification is strict (isSalesforceErrorBody requires an errorCode
-      // so a gateway's bare `message` does not dead-end a request); RENDERING
-      // stays permissive, so if such a body ever does reach a user its text is
-      // still shown rather than dropped.
       expect(parseRestErrorDetails('[{"message":"Forbidden"}]')).toEqual([
         { message: 'Forbidden', errorCode: '', fields: [] },
       ]);
@@ -324,26 +302,17 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
       expect(parseRestErrorDetails('not json')).toEqual([]);
       expect(parseRestErrorDetails('[]')).toEqual([]);
       expect(parseRestErrorDetails('null')).toEqual([]);
-      // Some endpoints answer with a bare object rather than an array.
       expect(parseRestErrorDetails('{"message":"nope","errorCode":"E"}')).toEqual([
         { message: 'nope', errorCode: 'E', fields: [] },
       ]);
-      // Entries without a message are not errors we can render.
       expect(parseRestErrorDetails('[{"errorCode":"E"}]')).toEqual([]);
-      // Non-string entries in fields[] are dropped rather than stringified.
       expect(parseRestErrorDetails('[{"message":"m","fields":["A",7,null]}]')).toEqual([
         { message: 'm', errorCode: '', fields: ['A'] },
       ]);
     });
   });
 
-  // A worker that never answers is a different diagnosis from a worker that
-  // answers "no session". Before this was fixed, every write inherited a 5s
-  // budget and a blown budget surfaced as "No Salesforce session available" —
-  // a false diagnosis, and a dangerous one for a write that may have committed.
   describe('worker timeouts', () => {
-    // Rejects the way defaultMessageBus does on a blown budget, and records the
-    // budget it was handed so the read/write split can be asserted.
     function timingOutBus(): MessageBus & { budgets: number[] } {
       const budgets: number[] = [];
       return {
@@ -393,7 +362,6 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
         );
         expect(err.message).toContain('the result is unknown');
         expect(err.message).toContain('may already have been saved');
-        // The honest framing must not assert the request did not happen.
         expect(err.message).not.toMatch(/\bfailed\b/);
       });
 
@@ -410,10 +378,6 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
       });
     });
 
-    // SOAP tunnels reads and writes through one POST, so `mutating` is declared
-    // per call site. Getting this wrong on a *read* is not merely noisy: it
-    // makes `timeout + mutating` mean "or a status poll was slow", which is the
-    // whole precision the discriminant exists to provide.
     describe('SOAP reads and polls', () => {
       it('a declared-read SOAP call never claims a possible commit', async () => {
         const bus = timingOutBus();
@@ -425,7 +389,6 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
         expect(err.message).toContain('Metadata checkDeployStatus SOAP call');
         expect(err.message).toContain('timed out after 30s');
         expect(err.message).toContain('retry the request');
-        // The three phrases that would be lies about a status poll.
         expect(err.message).not.toContain('may already have been saved');
         expect(err.message).not.toContain('the result is unknown');
         expect(err.message).not.toContain('No Salesforce session');
@@ -443,8 +406,6 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
       });
 
       it('an undeclared SOAP caller over-warns rather than under-warns', async () => {
-        // soap-explore sends a user-typed operation and cannot know. The safe
-        // default is mutating: a needless double-check beats a duplicate record.
         const bus = timingOutBus();
         const client = new SalesforceApiClient({ win: fakeWin(WIN), messageBus: bus });
         const err = await reject(client.apiSoap('Partner', 'whateverTheUserTyped', {}));
@@ -463,7 +424,6 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
         expect(err.message).not.toContain('No Salesforce session');
         expect(err.message).toContain('GET request timed out after 30s');
         expect(err.message).toContain('retry the request');
-        // A read never happened, so it must not hint the org may have changed.
         expect(err.message).not.toContain('may already have been saved');
       });
 
@@ -505,7 +465,6 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
         expect(sfApiErrorKind(noSession)).toBe('no-session');
         expect(sfApiErrorKind(httpError)).toBe('http-error');
 
-        // The pair a caller needs to say "outcome unknown" rather than "failed".
         expect((timedOut as { mutating?: boolean }).mutating).toBe(true);
         expect((timedOut as { timeoutMs?: number }).timeoutMs).toBe(WRITE_TIMEOUT_MS);
         expect((httpError as { status?: number }).status).toBe(400);
@@ -671,7 +630,6 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
         soap: { sentinel: string };
       };
       expect(sent.kind).toBe('soap');
-      // The page never puts a real sid in the envelope — only the sentinel.
       expect(sent.body).toContain(sent.soap.sentinel);
       expect(sent.body.toLowerCase()).toContain('sessionid');
     });
@@ -772,17 +730,12 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
       await expect(client.toolingQuery('SELECT Id FROM Flow')).rejects.toThrow(/No Salesforce session/);
     });
 
-    // A null reply has two causes that used to report identically. Telling the
-    // user their Salesforce session is gone when the real fix is "reload the
-    // tab" sends them hunting in exactly the wrong direction — the session is
-    // usually fine, the extension was just swapped out from under the page.
     it('says RELOAD THE TAB, not "no session", when the context is invalidated', async () => {
       const runtime = chrome.runtime as { id?: string; sendMessage: unknown };
       const realId = runtime.id;
       runtime.sendMessage = () => {
         throw new Error('Extension context invalidated.');
       };
-      // Chrome drops runtime.id the moment the context dies — the standard tell.
       runtime.id = undefined;
       try {
         const client = new SalesforceApiClient({ win: fakeWin(WIN) });
@@ -790,7 +743,6 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
         expect((err as Error).message).toMatch(/Reload the tab/i);
         expect((err as Error).message).toMatch(/session is unaffected/i);
         expect((err as { contextInvalidated?: boolean }).contextInvalidated).toBe(true);
-        // Still the same discriminant, so existing branching on kind is unchanged.
         expect((err as { sfdtKind?: string }).sfdtKind).toBe('no-session');
       } finally {
         runtime.id = realId;
@@ -798,8 +750,6 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
     });
 
     it('keeps the plain no-session message while the context is alive', async () => {
-      // Non-vacuity for the guard above: with runtime.id present (a live
-      // context), a null reply must NOT be blamed on invalidation.
       (chrome.runtime as { sendMessage: unknown }).sendMessage = (
         _msg: unknown,
         cb: (resp: unknown) => void,
@@ -810,9 +760,6 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
       expect((err as { contextInvalidated?: boolean }).contextInvalidated).toBeUndefined();
     });
 
-    // The end-to-end proof of the fix: with the real bus wired up and a worker
-    // that never calls back, a write survives well past the old 5s ceiling and
-    // then fails as a timeout — not as a lost session.
     describe('budget enforcement (fake timers)', () => {
       afterEach(() => {
         vi.useRealTimers();
@@ -821,7 +768,6 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
       it('a write is still in flight at 5s and 119s, and times out at 120s', async () => {
         vi.useFakeTimers();
         (chrome.runtime as { sendMessage: unknown }).sendMessage = () => {
-          /* worker never answers */
         };
         const client = new SalesforceApiClient({ win: fakeWin(WIN) });
         const pending = client.apiRequest('POST', '/services/data/v62.0/sobjects/Account', {
@@ -840,7 +786,7 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
         );
 
         await vi.advanceTimersByTimeAsync(5_000);
-        expect(settled).toBe(false); // the bug: this used to have failed by now
+        expect(settled).toBe(false);
         await vi.advanceTimersByTimeAsync(114_000);
         expect(settled).toBe(false);
         await vi.advanceTimersByTimeAsync(1_000);
@@ -868,15 +814,12 @@ describe('extension/lib/salesforce-api (thin client over sfApiFetch)', () => {
       it('the bus itself rejects with the worker-timeout signal, not a null resolution', async () => {
         vi.useFakeTimers();
         (chrome.runtime as { sendMessage: unknown }).sendMessage = () => {};
-        // Reach the bus through a client so the module keeps its single export
-        // surface; a resolution here would be the old resolve-null behaviour.
         const client = new SalesforceApiClient({ win: fakeWin(WIN) });
         const captured = client
           .apiGetText('/services/data/v62.0/tooling/sobjects/ApexLog/07L/Body')
           .then(() => null as Error | null, (e: Error) => e);
         await vi.advanceTimersByTimeAsync(READ_TIMEOUT_MS);
         expect((await captured)!.name).toBe('SfRequestTimeoutError');
-        // …and the raw signal the bus emits is the one the client looks for.
         expect(workerTimeoutError(1).name).toBe(WORKER_TIMEOUT_ERROR_NAME);
       });
     });

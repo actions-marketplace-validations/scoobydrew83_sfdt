@@ -1,7 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// Mock the pipeline modules so runFlowQuality is tested in isolation — we only
-// care that it forwards the right rulesConfig + meta into them.
 vi.mock('../src/normalize.js', () => ({
   normalize: vi.fn((metadata: { label?: string }, meta: object) => ({
     meta: { ...meta, label: metadata?.label },
@@ -18,6 +16,7 @@ import { normalize } from '../src/normalize.js';
 import { evaluate } from '../src/rules.js';
 import { calculateScore } from '../src/scorer.js';
 import { parseApiVersion, runFlowQuality, DEFAULT_RULES_CONFIG } from '../src/flow-quality.js';
+import { expectedGaApiVersion } from '../src/org-release.js';
 
 beforeEach(() => vi.clearAllMocks());
 
@@ -83,5 +82,11 @@ describe('runFlowQuality', () => {
   it('runs the score off the issue families', () => {
     runFlowQuality({ label: 'F' } as never);
     expect(vi.mocked(calculateScore)).toHaveBeenCalledWith([{ family: 'fam-1' }]);
+  });
+});
+
+describe('DEFAULT_RULES_CONFIG API version', () => {
+  it('U190: the default target is the GA API version from expectedGaApiVersion(), not a fixed 65', () => {
+    expect(DEFAULT_RULES_CONFIG.currentApiVersion).toBe(expectedGaApiVersion(new Date()));
   });
 });
